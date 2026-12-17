@@ -3,6 +3,8 @@
 import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { save } from '@tauri-apps/plugin-dialog'
+import { writeFile } from '@tauri-apps/plugin-fs'
 
 import { api, type MediaHealth, type MediaItem, type Workspace } from '../api'
 import { MediaPage } from './MediaPage'
@@ -14,6 +16,7 @@ vi.mock('../api', () => ({
     media: vi.fn(),
     mediaUrl: vi.fn(),
     mediaHealth: vi.fn(),
+    renameMedia: vi.fn(),
     deleteMedia: vi.fn(),
     deleteMediaFiles: vi.fn(),
   },
@@ -38,10 +41,36 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
   vi.clearAllMocks()
 })
 
 describe('MediaPage filtered exports', () => {
+  it('does not write an error response to the chosen media path', async () => {
+    const user = userEvent.setup()
+    vi.mocked(save).mockResolvedValueOnce('audio.mp3')
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, arrayBuffer: async () => new ArrayBuffer(1) }))
+    render(<MediaPage onExport={vi.fn()} onExportSelected={vi.fn()} notify={vi.fn()} />)
+    await screen.findByText('answer.mp3')
+    await user.click(screen.getAllByTitle('저장')[0])
+    await screen.findByText('미디어를 불러오지 못해 파일을 저장하지 않았습니다.')
+    expect(api.mediaUrl).toHaveBeenCalledWith('0', 'answer.mp3')
+    expect(writeFile).not.toHaveBeenCalled()
+  })
+
+  it('checks the previous filename when renaming', async () => {
+    const user = userEvent.setup()
+    vi.mocked(api.renameMedia).mockRejectedValueOnce(new Error('미디어 목록이 변경되었습니다.'))
+    render(<MediaPage onExport={vi.fn()} onExportSelected={vi.fn()} notify={vi.fn()} />)
+    await screen.findByText('answer.mp3')
+    await user.click(screen.getAllByTitle('파일명 수정')[0])
+    const input = screen.getByDisplayValue('answer.mp3')
+    await user.clear(input)
+    await user.type(input, 'a.mp3{Enter}')
+    await screen.findByText('미디어 목록이 변경되었습니다.')
+    expect(api.renameMedia).toHaveBeenCalledWith('0', 'a.mp3', 'answer.mp3')
+  })
+
   it('labels a type-filtered export accurately and forwards the media type', async () => {
     const user = userEvent.setup()
     const onExport = vi.fn()
@@ -89,7 +118,7 @@ describe('MediaPage delete confirmation', () => {
 
     await user.click(within(modalCard!).getByRole('button', { name: '삭제' }))
 
-    expect(api.deleteMedia).toHaveBeenCalledWith('0', false)
+    expect(api.deleteMedia).toHaveBeenCalledWith('0', false, 'answer.mp3')
     expect(confirmSpy).not.toHaveBeenCalled()
     await screen.findByText('notes.pdf')
     expect(screen.queryByText('answer.mp3')).toBeNull()
@@ -112,6 +141,17 @@ describe('MediaPage delete confirmation', () => {
     const modalCard = (await screen.findByText("'answer.mp3'을(를) 제거할까요?")).closest('div')
     await user.click(within(modalCard!).getByRole('button', { name: '삭제' }))
 
-    expect(api.deleteMedia).toHaveBeenCalledWith('0', true)
+    expect(api.deleteMedia).toHaveBeenCalledWith('0', true, 'answer.mp3')
+  })
+
+  it('identifies each selected file by the ID and displayed name', async () => {
+    const user = userEvent.setup()
+    vi.mocked(api.mediaHealth).mockResolvedValue(emptyHealth)
+    vi.mocked(api.deleteMediaFiles).mockResolvedValue({ workspace: fakeWorkspace })
+    render(<MediaPage onExport={vi.fn()} onExportSelected={vi.fn()} notify={vi.fn()} />)
+    await user.click(await screen.findByRole('checkbox', { name: '전체 선택' }))
+    await user.click(screen.getByRole('button', { name: '선택 항목 삭제' }))
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '삭제' }))
+    expect(api.deleteMediaFiles).toHaveBeenCalledWith(['0', '1'], false, { 0: 'answer.mp3', 1: 'notes.pdf' })
   })
 })

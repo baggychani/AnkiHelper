@@ -141,7 +141,22 @@ describe('FieldsPage field editing', () => {
     expect(within(modalCard!).getByText(/2개 노트에 내용이 있습니다/)).toBeTruthy()
 
     await user.click(within(modalCard!).getByRole('button', { name: '필드 삭제' }))
-    expect(onDelete).toHaveBeenCalledWith(0)
+    expect(onDelete).toHaveBeenCalledWith(0, 'Front')
+  })
+
+  it('does not issue a second positional delete while the first confirmation is pending', async () => {
+    const user = userEvent.setup()
+    let finish!: () => void
+    const onDelete = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
+    render(<FieldsPage noteType={noteType} {...noop} onDelete={onDelete} />)
+    await user.click(screen.getAllByTitle('필드 삭제')[0])
+    const dialog = screen.getByRole('dialog')
+    await user.dblClick(within(dialog).getByRole('button', { name: '필드 삭제' }))
+    await user.click(within(dialog).getByRole('button', { name: '삭제 중…' }))
+    expect(onDelete).toHaveBeenCalledOnce()
+    expect(onDelete).toHaveBeenCalledWith(0, 'Front')
+    await act(async () => finish())
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('clones the note type under the entered name', async () => {

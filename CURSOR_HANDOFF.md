@@ -6,7 +6,7 @@
 
 - Windows용 Anki APKG 편집기입니다. React/Vite/Tailwind UI → 로컬 FastAPI (`127.0.0.1:8765`) → APKG 처리 로직 순서로 동작하며, APKG는 외부 서버로 전송하지 않습니다.
 - 주요 진입점: `app.py`(데스크톱 실행), `frontend/src/App.tsx`(UI 상태/라우팅), `frontend/src/api.ts`(API 계약), `src/anki_helper/backend.py`(FastAPI), `src/anki_helper/anki_package.py`(APKG·미디어 핵심).
-- `run.ps1`은 데스크톱 UI가 아니라 FastAPI만 실행합니다. `app.py`와 Tauri 개발 실행은 포트 **1420/8765**의 기존 리스너를 종료하므로 다른 서비스를 같은 포트에 띄우지 마세요.
+- `run.ps1`은 FastAPI만 실행합니다. 개발 모드는 **1420/8765**, 설치 앱은 **8765** 포트를 사용합니다. 포트를 사용할 수 없으면 새 실행이 중단되므로 기존 작업을 저장하고 앱을 닫은 뒤 다시 시작하세요.
 
 ## 이번 정리에서 완료한 내용
 

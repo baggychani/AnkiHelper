@@ -22,7 +22,8 @@ function formatSize(bytes: number) {
   return `${(bytes / 1048576).toFixed(1)} MB`
 }
 
-export function MediaPage({ onExport, onExportSelected, notify }: {
+export function MediaPage({ onExport, onExportSelected, notify, saving = false }: {
+  saving?: boolean
   onExport: (mediaType?: MediaItem['type']) => void
   onExportSelected: (storedNames: string[]) => void
   notify: (message: string) => void
@@ -159,7 +160,7 @@ export function MediaPage({ onExport, onExportSelected, notify }: {
     setRenaming(true)
     setError('')
     try {
-      const result = await api.renameMedia(item.stored_name, next)
+      const result = await api.renameMedia(item.stored_name, next, item.name)
       setItems((current) => current.map((entry) => entry.stored_name === item.stored_name ? result.item : entry).sort((left, right) => left.name.localeCompare(right.name)))
       setHealth(null)
       setEditing('')
@@ -182,7 +183,7 @@ export function MediaPage({ onExport, onExportSelected, notify }: {
     setError('')
     setPlaying(item.stored_name)
     try {
-      const response = await fetch(api.mediaUrl(item.stored_name), { cache: 'no-store' })
+      const response = await fetch(api.mediaUrl(item.stored_name, item.name), { cache: 'no-store' })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const bytes = await response.arrayBuffer()
       if (playbackRequestRef.current !== requestId) return
@@ -227,15 +228,17 @@ export function MediaPage({ onExport, onExportSelected, notify }: {
     } catch (caught) { setError(caught instanceof Error ? caught.message : '사용처를 확인하지 못했습니다.') }
   }
   const performDelete = async () => {
-    if (!deleteConfirm || deleteBusy) return
+    if (!deleteConfirm || deleteBusy || saving) return
     const { targets, references } = deleteConfirm
     setDeleteBusy(true)
     setError('')
     try {
       const removedNames = new Set(targets.map((item) => item.stored_name))
       const workspace = targets.length === 1
-        ? (await api.deleteMedia(targets[0].stored_name, references.length > 0)).workspace
-        : (await api.deleteMediaFiles([...removedNames], references.length > 0)).workspace
+        ? (await api.deleteMedia(targets[0].stored_name, references.length > 0, targets[0].name)).workspace
+        : (await api.deleteMediaFiles(
+          [...removedNames], references.length > 0, Object.fromEntries(targets.map((item) => [item.stored_name, item.name])),
+        )).workspace
       playbackRequestRef.current += 1; disposeAudio(); setPlaying('')
       setItems((current) => current.filter((entry) => !removedNames.has(entry.stored_name)))
       setChecked((current) => { const next = new Set(current); removedNames.forEach((name) => next.delete(name)); return next })
@@ -265,10 +268,16 @@ export function MediaPage({ onExport, onExportSelected, notify }: {
     </>
   }
   const downloadOne = async (item: MediaItem) => {
-    const destination = await save({ defaultPath: item.name, filters: [{ name: '미디어 파일', extensions: [item.name.split('.').pop() || '*'] }] })
-    if (!destination) return
-    const response = await fetch(api.mediaUrl(item.stored_name))
-    await writeFile(destination, new Uint8Array(await response.arrayBuffer()))
+    setError('')
+    try {
+      const destination = await save({ defaultPath: item.name, filters: [{ name: '미디어 파일', extensions: [item.name.split('.').pop() || '*'] }] })
+      if (!destination) return
+      const response = await fetch(api.mediaUrl(item.stored_name, item.name), { cache: 'no-store' })
+      if (!response.ok) throw new Error('미디어를 불러오지 못해 파일을 저장하지 않았습니다.')
+      await writeFile(destination, new Uint8Array(await response.arrayBuffer()))
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '미디어 파일을 저장하지 못했습니다.')
+    }
   }
   const copyReference = async (item: MediaItem) => {
     const family = item.name.replace(/\.[^.]+$/, '').replace(/[^\w-]/g, '_')
@@ -337,12 +346,12 @@ export function MediaPage({ onExport, onExportSelected, notify }: {
     setFilter(next)
   }
   const icon = (item: MediaItem) => item.type === 'image'
-    ? <img src={api.mediaUrl(item.stored_name)} alt="" onMouseEnter={() => setHoverPreview(item)} onMouseLeave={() => setHoverPreview((current) => current?.stored_name === item.stored_name ? null : current)} className="h-10 w-10 cursor-zoom-in rounded-lg bg-slate-100 object-cover" />
+    ? <img src={api.mediaUrl(item.stored_name, item.name)} alt="" onMouseEnter={() => setHoverPreview(item)} onMouseLeave={() => setHoverPreview((current) => current?.stored_name === item.stored_name ? null : current)} className="h-10 w-10 cursor-zoom-in rounded-lg bg-slate-100 object-cover" />
     : <span className="grid h-10 w-10 place-items-center rounded-lg bg-violet-100 text-violet-600">{item.type === 'font' ? <Type size={17} /> : item.type === 'video' ? <Play size={17} /> : <Music2 size={17} />}</span>
   const copyLabel = (item: MediaItem) => item.type === 'font' ? 'CSS 복사' : item.type === 'other' ? '이름 복사' : '태그 복사'
   const allVisibleChecked = visible.length > 0 && visible.every((item) => checked.has(item.stored_name))
 
-  return <><div className="mx-auto flex h-full min-h-0 max-w-[1420px] flex-col gap-4">
+  return <fieldset className="contents" disabled={saving} aria-busy={saving}><div className="mx-auto flex h-full min-h-0 max-w-[1420px] flex-col gap-4">
     <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-2 rounded-2xl border border-slate-200/70 bg-white px-5 py-3 text-xs shadow-card">
       <button type="button" aria-pressed={filter === 'all'} onClick={() => chooseFilter('all')} className={`text-sm font-bold transition hover:text-indigo-600 ${filter === 'all' ? 'text-slate-800' : 'text-slate-700'}`}>미디어 {items.length.toLocaleString()}개</button>
       <button type="button" aria-pressed={filter === 'audio'} onClick={() => chooseFilter('audio')} className={`inline-flex items-center gap-1.5 transition hover:text-violet-700 ${filter === 'audio' ? 'font-semibold text-violet-700' : 'text-slate-500'}`}><Music2 size={14} className="text-violet-500" />음성 {count('audio').toLocaleString()}</button>
@@ -369,8 +378,8 @@ export function MediaPage({ onExport, onExportSelected, notify }: {
       {health && <div className="mb-3 shrink-0 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"><div className="flex items-center justify-between gap-3"><b>미디어 검사 결과</b><button onClick={() => setHealth(null)} className="font-semibold text-amber-700">닫기</button></div><div className="mt-2 space-y-1 leading-5">{health.missing.length > 0 && <p>누락된 참조 {health.missing.length}개: {health.missing.slice(0, 3).map((item) => `${item.filename} (${item.location})`).join(', ')}</p>}{health.mapped_missing.length > 0 && <p>APKG 미디어 맵에만 남은 파일 {health.mapped_missing.length}개</p>}{health.unused.length > 0 && <p>노트·디자인에서 쓰이지 않는 일반 파일 {health.unused.length}개</p>}{health.static_unreferenced.length > 0 && <p>참조되지 않는 디자인용 _ 파일 {health.static_unreferenced.length}개</p>}{health.case_collisions.length > 0 && <p>대소문자 충돌 {health.case_collisions.length}개</p>}{health.unindexed_entries.length > 0 && <p>미디어 맵에 없는 APKG 항목 {health.unindexed_entries.length}개</p>}{health.missing.length + health.mapped_missing.length + health.unused.length + health.static_unreferenced.length + health.case_collisions.length + health.unindexed_entries.length === 0 && <p>누락·중복·미사용 참조를 찾지 못했습니다.</p>}</div></div>}
       <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-slate-200">{visible.length === 0 ? <div className="grid h-full min-h-40 place-items-center px-4 text-center text-sm text-slate-400">추가한 이미지, 음성, 영상, 폰트 파일이 여기에 표시됩니다.</div> : visible.map((item) => <div id={`media-${item.stored_name}`} key={item.stored_name} className={`flex flex-wrap items-center gap-3 border-b border-slate-100 px-4 py-3 last:border-0 transition-[background-color,box-shadow] duration-500 ${highlighted === item.stored_name ? 'bg-violet-100/90 shadow-[inset_0_0_0_2px_rgba(139,92,246,0.45)]' : ''}`}><input type="checkbox" checked={checked.has(item.stored_name)} onChange={() => toggleChecked(item.stored_name)} className="h-4 w-4 shrink-0 rounded border-slate-300" />{icon(item)}{editing === item.stored_name ? <input autoFocus value={renameDraft} disabled={renaming} onChange={(event) => setRenameDraft(event.target.value)} onBlur={() => { if (renameSkipBlur.current) { renameSkipBlur.current = false; return } void commitRename(item) }} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur() } else if (event.key === 'Escape') { event.preventDefault(); renameSkipBlur.current = true; setEditing(''); setRenameDraft(item.name) } }} className="min-w-0 flex-1 rounded-lg border border-indigo-300 bg-white px-2.5 py-1.5 text-sm font-medium text-slate-700 outline-none ring-2 ring-indigo-100" /> : <span className="min-w-0 flex-1 truncate text-sm font-medium" title={item.name}>{item.name}<small className="ml-2 text-xs font-normal text-slate-400">{formatSize(item.size)}</small></span>}{item.type === 'audio' && <button onClick={() => play(item)} className={`inline-flex h-9 items-center gap-2 rounded-lg px-3 text-xs font-semibold ${playing === item.stored_name ? 'bg-violet-600 text-white' : 'bg-violet-50 text-violet-700'}`}>{playing === item.stored_name ? '■ 정지' : '▶ 듣기'}</button>}{item.type === 'video' && <button onClick={() => setVideo(item)} className="inline-flex h-9 items-center gap-2 rounded-lg bg-rose-50 px-3 text-xs font-semibold text-rose-700"><Play size={14} />미리보기</button>}<button title="사용처 보기" disabled={usageBusy} onClick={() => void showUsage(item)} className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-50 hover:text-slate-700 disabled:opacity-50"><Link2 size={15} /></button><button title={copyLabel(item)} onClick={() => void copyReference(item)} className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-50 hover:text-slate-700"><Copy size={15} /></button><button title="파일명 수정" onClick={() => beginRename(item)} className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-50 hover:text-slate-700"><Pencil size={15} /></button><button title="저장" onClick={() => void downloadOne(item)} className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-50 hover:text-slate-700"><Download size={15} /></button><button onClick={() => void confirmRemove(item)} className="inline-flex h-9 items-center gap-2 rounded-lg px-3 text-xs font-semibold text-rose-600 hover:bg-rose-50"><Trash2 size={14} />삭제</button></div>)}</div>
     </section>
-    {video && <Dialog label={`${video.name} 미리보기`} onDismiss={() => setVideo(null)} dismissOnBackdrop className="fixed inset-0 grid place-items-center bg-slate-950/60 p-4"><div className="w-full max-w-3xl rounded-2xl bg-white p-4 shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="mb-3 flex items-center justify-between gap-3"><b className="truncate">{video.name}</b><button onClick={() => setVideo(null)} className="rounded-lg border px-3 py-1.5 text-xs font-semibold">닫기</button></div><video src={api.mediaUrl(video.stored_name)} controls autoPlay className="max-h-[70vh] w-full rounded-xl bg-slate-950" /></div></Dialog>}
-    {deleteConfirm && <Modal
+    {video && <Dialog label={`${video.name} 미리보기`} onDismiss={() => setVideo(null)} dismissOnBackdrop className="fixed inset-0 grid place-items-center bg-slate-950/60 p-4"><div className="w-full max-w-3xl rounded-2xl bg-white p-4 shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="mb-3 flex items-center justify-between gap-3"><b className="truncate">{video.name}</b><button onClick={() => setVideo(null)} className="rounded-lg border px-3 py-1.5 text-xs font-semibold">닫기</button></div><video src={api.mediaUrl(video.stored_name, video.name)} controls autoPlay className="max-h-[70vh] w-full rounded-xl bg-slate-950" /></div></Dialog>}
+    {deleteConfirm && !saving && <Modal
       title={deleteConfirm.targets.length === 1 ? `'${deleteConfirm.targets[0].name}'을(를) 제거할까요?` : `선택한 ${deleteConfirm.targets.length}개 파일을 제거할까요?`}
       description={deleteConfirmDescription(deleteConfirm)}
       tone="danger"
@@ -403,6 +412,6 @@ export function MediaPage({ onExport, onExportSelected, notify }: {
       </div></Dialog>
     })()}
   </div>
-  {hoverPreview && <div className="pointer-events-none fixed bottom-6 right-6 z-[200] rounded-2xl border border-slate-200 bg-white p-3 shadow-2xl"><img src={api.mediaUrl(hoverPreview.stored_name)} alt="" className="max-h-64 max-w-64 rounded-lg object-contain" /><p className="mt-2 max-w-64 truncate text-xs font-medium text-slate-600">{hoverPreview.name}</p></div>}
-  </>
+  {hoverPreview && <div className="pointer-events-none fixed bottom-6 right-6 z-[200] rounded-2xl border border-slate-200 bg-white p-3 shadow-2xl"><img src={api.mediaUrl(hoverPreview.stored_name, hoverPreview.name)} alt="" className="max-h-64 max-w-64 rounded-lg object-contain" /><p className="mt-2 max-w-64 truncate text-xs font-medium text-slate-600">{hoverPreview.name}</p></div>}
+  </fieldset>
 }

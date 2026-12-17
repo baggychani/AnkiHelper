@@ -3,6 +3,7 @@
 use std::{
     env,
     fs,
+    net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::Mutex,
@@ -11,6 +12,7 @@ use tauri::{Manager, RunEvent, WebviewWindow};
 
 const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
 const DEFAULT_WINDOW_HEIGHT: f64 = 820.0;
+const BACKEND_PORT: u16 = 8765;
 
 fn should_start_maximized(window: &WebviewWindow) -> bool {
     let monitor = match window.current_monitor() {
@@ -198,20 +200,6 @@ fn spawn_process(mut command: Command) -> Result<Child, String> {
     Ok(child)
 }
 
-fn free_backend_port() {
-    #[cfg(windows)]
-    {
-        let _ = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Get-NetTCPConnection -LocalPort 8765 -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }; Get-Process -Name 'anki-helper-backend' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-}
-
 fn random_api_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     #[cfg(windows)]
@@ -236,7 +224,6 @@ fn random_api_token() -> Result<String, String> {
 }
 
 fn spawn_dev_backend(token: &str) -> Result<Child, String> {
-    free_backend_port();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -255,7 +242,7 @@ fn spawn_dev_backend(token: &str) -> Result<Child, String> {
             "--host",
             "127.0.0.1",
             "--port",
-            "8765",
+            &BACKEND_PORT.to_string(),
         ])
         .current_dir(&root)
         .env("PYTHONPATH", root.join("src"))
@@ -264,7 +251,13 @@ fn spawn_dev_backend(token: &str) -> Result<Child, String> {
 }
 
 fn start_backend(token: &str) -> Result<Child, String> {
-    free_backend_port();
+    // Direct launches bypass app.py. A port owner may have unsaved work.
+    let probe = TcpListener::bind(("127.0.0.1", BACKEND_PORT)).map_err(|error| {
+        format!(
+            "로컬 포트({BACKEND_PORT})를 사용할 수 없습니다. 이미 실행 중인 Anki Helper나 다른 프로그램을 확인하세요.\n{error}"
+        )
+    })?;
+    drop(probe);
     if let Some(path) = bundled_backend() {
         let mut command = Command::new(path);
         command.env("ANKI_HELPER_API_TOKEN", token);

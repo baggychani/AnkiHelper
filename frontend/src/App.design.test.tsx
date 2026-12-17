@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { save } from '@tauri-apps/plugin-dialog'
+import { writeFile } from '@tauri-apps/plugin-fs'
 import App from './App'
 import { codeValue, setCode } from '../test-utils/editor'
 import { api, type Workspace } from './api'
@@ -8,7 +10,10 @@ import { api, type Workspace } from './api'
 vi.mock('./api', () => ({ api: {
   ready: vi.fn().mockResolvedValue(undefined), status: vi.fn(),
   media: vi.fn().mockResolvedValue([]), preview: vi.fn(), updateTemplate: vi.fn(), savePackage: vi.fn(),
+  copyPackage: vi.fn(), exportUrl: vi.fn(),
 } }))
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }))
+vi.mock('@tauri-apps/plugin-fs', () => ({ writeFile: vi.fn() }))
 
 const initial: Workspace = {
   source: 'audit.apkg', source_name: 'audit.apkg', media_count: 1,
@@ -26,7 +31,7 @@ beforeEach(() => {
   vi.mocked(api.preview).mockResolvedValue({ html: 'preview', cloze_ordinals: [], cloze_ordinal: 0 })
   Object.defineProperty(window, 'matchMedia', { configurable: true, value: vi.fn().mockReturnValue({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }) })
 })
-afterEach(() => { cleanup(); vi.clearAllMocks() })
+afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals() })
 
 function navigate(page: string) {
   act(() => window.dispatchEvent(new CustomEvent('ankihelper:navigate', { detail: page })))
@@ -95,6 +100,78 @@ it('full save keeps its drafts and does not write the file if applying a draft f
   await screen.findByRole('dialog', { name: '작업을 완료하지 못했습니다' })
   expect(codeValue()).toBe(draft)
   expect(api.savePackage).not.toHaveBeenCalled()
+})
+
+it('applies drafts to a backend APKG copy while keeping the source dirty', async () => {
+  const applied = structuredClone(initial)
+  applied.note_types[0].templates[0].front = draft
+  vi.mocked(api.updateTemplate).mockResolvedValueOnce(applied)
+  vi.mocked(save).mockResolvedValueOnce('other.apkg')
+  vi.mocked(api.copyPackage).mockResolvedValueOnce({ saved_to: 'other.apkg' })
+  await edit()
+  fireEvent.click(screen.getByTitle('다른 이름으로 APKG 저장'))
+  await waitFor(() => expect(api.copyPackage).toHaveBeenCalledWith('other.apkg'))
+  expect(api.updateTemplate).toHaveBeenCalledWith('basic', 0, { front: draft })
+  expect(api.updateTemplate).toHaveBeenCalledBefore(vi.mocked(api.copyPackage))
+  expect(writeFile).not.toHaveBeenCalled()
+  expect(api.savePackage).not.toHaveBeenCalled()
+  expect(screen.getByTitle('audit.apkg')).toBeTruthy()
+  expect(screen.getByRole('button', { name: /저장.*Ctrl\+S/ }).hasAttribute('disabled')).toBe(false)
+})
+
+it('retains the draft when the destination picker is cancelled', async () => {
+  vi.mocked(save).mockResolvedValueOnce(null)
+  await edit()
+  await act(async () => { fireEvent.click(screen.getByTitle('다른 이름으로 APKG 저장')) })
+  expect(api.updateTemplate).not.toHaveBeenCalled()
+  expect(api.copyPackage).not.toHaveBeenCalled()
+  expect(codeValue()).toBe(draft)
+})
+
+it('applies drafts before creating a project ZIP', async () => {
+  const applied = structuredClone(initial)
+  applied.note_types[0].templates[0].front = draft
+  vi.mocked(api.updateTemplate).mockResolvedValueOnce(applied)
+  vi.mocked(save).mockResolvedValueOnce('other.zip')
+  vi.mocked(api.exportUrl).mockReturnValueOnce('project-url')
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, arrayBuffer: async () => new ArrayBuffer(2) }))
+  await edit()
+  fireEvent.click(screen.getByTitle('편집 프로젝트 내보내기'))
+  await waitFor(() => expect(writeFile).toHaveBeenCalledWith('other.zip', new Uint8Array(2)))
+  expect(api.updateTemplate).toHaveBeenCalledBefore(vi.mocked(api.exportUrl))
+})
+
+it.each(['다른 이름으로 APKG 저장', '편집 프로젝트 내보내기'])('stops %s if applying a draft fails', async (button) => {
+  vi.mocked(save).mockResolvedValueOnce('other.apkg')
+  vi.mocked(api.updateTemplate).mockRejectedValueOnce(new Error('DRAFT FAILURE'))
+  await edit()
+  fireEvent.click(screen.getByTitle(button))
+  await screen.findByText('DRAFT FAILURE')
+  expect(api.copyPackage).not.toHaveBeenCalled()
+  expect(api.exportUrl).not.toHaveBeenCalled()
+  expect(codeValue()).toBe(draft)
+})
+
+it('locks media during save and refreshes renumbered media and selections on success', async () => {
+  const media = { name: 'B.mp3', stored_name: '1', size: 2, type: 'audio' } as const
+  vi.mocked(api.media).mockResolvedValueOnce([media]).mockResolvedValueOnce([{ ...media, stored_name: '0' }])
+  let finish!: () => void
+  vi.mocked(api.savePackage).mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve({ workspace: initial, saved_to: initial.source, backup: null })
+  }))
+  render(<App />)
+  await screen.findByTitle('audit.apkg')
+  navigate('media')
+  await screen.findByText('B.mp3')
+  fireEvent.click(screen.getByRole('checkbox', { name: '전체 선택' }))
+  expect(screen.getByText('1개 선택됨')).toBeTruthy()
+  act(() => window.dispatchEvent(new Event('ankihelper:request-save')))
+  await waitFor(() => expect(screen.getByRole('button', { name: '삭제' }).matches(':disabled')).toBe(true))
+  await act(async () => finish())
+  await waitFor(() => expect(document.getElementById('media-0')?.textContent).toContain('B.mp3'))
+  expect(document.getElementById('media-1')).toBeNull()
+  expect(screen.queryByText('1개 선택됨')).toBeNull()
+  expect(screen.getByRole('button', { name: '삭제' }).matches(':disabled')).toBe(false)
 })
 
 it('renames a pending draft after leaving the design page, and saves the updated reference', async () => {

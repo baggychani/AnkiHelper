@@ -18,6 +18,7 @@ import { SideAction } from './components/SideAction'
 import { SpreadsheetImportWizard } from './components/SpreadsheetImportWizard'
 import { Welcome } from './components/Welcome'
 import { designDraftSavedValue, designDraftsArePending, parseDesignDraftKey, renameDesignDraftMedia, type MediaChangedDetail } from './designDrafts'
+import { suggestedApkgName } from './saveNames'
 import { isNewerVersion } from './version'
 import { DataPage } from './pages/DataPage'
 import { DesignPage } from './pages/DesignPage'
@@ -52,6 +53,7 @@ function App() {
   const previewRevision = useRef(0)
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 1080)
   const [busy, setBusy] = useState(false)
+  const [mediaRevision, setMediaRevision] = useState(0)
   const [dirty, setDirty] = useState(false)
   const [designDrafts, setDesignDrafts] = useState<Record<string, string>>({})
   const [toast, setToast] = useState('')
@@ -190,11 +192,18 @@ function App() {
     return () => window.removeEventListener('resize', fitSidebar)
   }, [])
   useEffect(() => { const navigate = (event: Event) => setPage((event as CustomEvent<Page>).detail); window.addEventListener('ankihelper:navigate', navigate); return () => window.removeEventListener('ankihelper:navigate', navigate) }, [])
+  const afterSave = useCallback(({ workspace, backup }: { workspace: Workspace; backup: string | null }) => {
+    hydrate(workspace)
+    // Modern packages reassign numeric media IDs on save. Drop the old selections and dialogs.
+    setMediaRevision((revision) => revision + 1)
+    setDirty(false)
+    notify(`저장했습니다 · 백업: ${backup ?? '생성 안 됨'}`)
+  }, [hydrate, notify])
   useEffect(() => {
-    const saved = (event: Event) => { const detail = (event as CustomEvent<{ workspace: Workspace; backup: string | null }>).detail; hydrate(detail.workspace); setDirty(false); notify(`저장했습니다 · 백업: ${detail.backup ?? '생성 안 됨'}`) }
+    const saved = (event: Event) => afterSave((event as CustomEvent<{ workspace: Workspace; backup: string | null }>).detail)
     window.addEventListener('ankihelper:saved', saved)
     return () => window.removeEventListener('ankihelper:saved', saved)
-  }, [hydrate, notify])
+  }, [afterSave])
   useEffect(() => {
     const mediaChanged = (event: Event) => {
       const detail = (event as CustomEvent<MediaChangedDetail>).detail
@@ -233,17 +242,15 @@ function App() {
     try {
       let destination: string | undefined
       if (workspace.requires_save_as) {
-        const chosen = await save({ defaultPath: `${selected?.name ?? 'Anki'}_수정본.apkg`, filters: [{ name: 'Anki 패키지', extensions: ['apkg'] }] })
+        const chosen = await save({ defaultPath: suggestedApkgName(workspace.source_name), filters: [{ name: 'Anki 패키지', extensions: ['apkg'] }] })
         if (!chosen) return false
         destination = chosen
       }
-      const result = await api.savePackage(destination)
-      hydrate(result.workspace); setDirty(false)
-      notify(`저장했습니다 · 백업: ${result.backup ?? '생성 안 됨'}`)
+      afterSave(await api.savePackage(destination))
       return true
     } catch (caught) { setError(caught instanceof Error ? caught.message : '저장하지 못했습니다.'); return false }
     finally { setBusy(false) }
-  }, [hydrate, notify, selected, workspace])
+  }, [afterSave, workspace])
 
   const flushDesignDrafts = useCallback(async (): Promise<boolean> => {
     if (!workspace || !designDraftsArePending(designDrafts, workspace)) return true
@@ -279,9 +286,10 @@ function App() {
   }, [designDrafts, hydrate, workspace])
 
   const saveAll = useCallback(async () => {
+    if (busy) return
     if (!(await flushDesignDrafts())) return
     await persist()
-  }, [flushDesignDrafts, persist])
+  }, [busy, flushDesignDrafts, persist])
 
   useEffect(() => { const requestSave = () => { void saveAll() }; window.addEventListener('ankihelper:request-save', requestSave); return () => window.removeEventListener('ankihelper:request-save', requestSave) }, [saveAll])
 
@@ -294,7 +302,7 @@ function App() {
   }, [page, saveAll, workspace])
 
   const exportFile = async (kind: ExportKind, mediaType?: MediaKind, storedNames?: string[]) => {
-    if (!selected) return
+    if (!selected || busy) return
     const details = {
       tsv: ['tsv', '입력', '입력 TSV'], design: ['json', '디자인', '디자인 JSON'],
       bundle: ['apkg', '수정본', '수정본 APKG'], media: ['zip', '미디어', '미디어 ZIP'],
@@ -302,12 +310,23 @@ function App() {
     }[kind]
     const mediaLabels: Record<MediaKind, string> = { audio: '음성', image: '이미지', video: '영상', font: '폰트', other: '기타' }
     const mediaSuffix = kind === 'media' && mediaType ? `_${mediaLabels[mediaType]}` : kind === 'media' && storedNames?.length ? '_선택' : ''
-    const destination = await save({ defaultPath: `${selected.name.replace(/[\\/:*?"<>|]/g, '_')}_${details[1]}${mediaSuffix}.${details[0]}`, filters: [{ name: details[2], extensions: [details[0]] }] })
-    if (!destination) return
+    const defaultPath = kind === 'bundle'
+      ? suggestedApkgName(workspace?.source_name ?? selected.name, true)
+      : `${selected.name.replace(/[\\/:*?"<>|]/g, '_')}_${details[1]}${mediaSuffix}.${details[0]}`
     try {
-      const response = await fetch(api.exportUrl(kind, selected.id, mediaType, storedNames))
-      if (!response.ok) throw new Error('내보낼 파일을 만들지 못했습니다.')
-      await writeFile(destination, new Uint8Array(await response.arrayBuffer()))
+      const destination = await save({ defaultPath, filters: [{ name: details[2], extensions: [details[0]] }] })
+      if (!destination) return
+      if ((kind === 'bundle' || kind === 'project') && !(await flushDesignDrafts())) return
+      if (kind === 'bundle') {
+        // The backend protects the open source and writes a separate APKG atomically.
+        setBusy(true)
+        try { await api.copyPackage(destination) }
+        finally { setBusy(false) }
+      } else {
+        const response = await fetch(api.exportUrl(kind, selected.id, mediaType, storedNames))
+        if (!response.ok) throw new Error('내보낼 파일을 만들지 못했습니다.')
+        await writeFile(destination, new Uint8Array(await response.arrayBuffer()))
+      }
       notify(`${details[2]} 파일을 저장했습니다.`)
     } catch (caught) { setError(caught instanceof Error ? caught.message : '파일을 저장하지 못했습니다.') }
   }
@@ -495,11 +514,11 @@ function App() {
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden">
           <nav className="shrink-0 space-y-1 px-2 pt-2 lg:px-3 lg:pt-4">{navItems.map(([id, label, Icon]) => <button key={id} disabled={!workspace && id !== 'overview'} onClick={() => setPage(id)} title={label} className={`flex h-11 w-full items-center rounded-xl px-3 text-left text-[13px] font-medium transition ${page === id ? 'bg-white/[.11] text-white shadow-[inset_3px_0_0_#818cf8]' : 'text-slate-500 hover:bg-white/[.055] hover:text-slate-200'} disabled:opacity-30`}><Icon size={18} /><span className={`${sidebarOpen ? 'ml-3 opacity-100' : 'w-0 opacity-0'} whitespace-nowrap transition-all`}>{label}</span></button>)}</nav>
           <div className="mt-auto shrink-0 px-2 pb-3 pt-4 lg:px-3 lg:pb-4"><p className={`${sidebarOpen ? 'block' : 'hidden'} mb-2 px-3 text-[10px] font-semibold tracking-[.14em] text-slate-600`}>가져오기·내보내기</p>
-            <SideAction label="편집 프로젝트 내보내기" icon={FileArchive} compact={!sidebarOpen} disabled={!selected} onClick={() => exportFile('project')} />
-            <SideAction label="미디어 파일 추출" icon={Music2} compact={!sidebarOpen} disabled={!selected} onClick={() => exportFile('media')} />
-            <SideAction label="입력 TSV" icon={Download} compact={!sidebarOpen} disabled={!selected} onClick={() => exportFile('tsv')} />
-            <SideAction label="디자인 내보내기" icon={Code2} compact={!sidebarOpen} disabled={!selected} onClick={() => void exportAnkiDesign()} />
-            <SideAction label="다른 이름으로 APKG 저장" icon={HardDrive} compact={!sidebarOpen} disabled={!selected} onClick={() => exportFile('bundle')} />
+            <SideAction label="편집 프로젝트 내보내기" icon={FileArchive} compact={!sidebarOpen} disabled={!selected || busy} onClick={() => exportFile('project')} />
+            <SideAction label="미디어 파일 추출" icon={Music2} compact={!sidebarOpen} disabled={!selected || busy} onClick={() => exportFile('media')} />
+            <SideAction label="입력 TSV" icon={Download} compact={!sidebarOpen} disabled={!selected || busy} onClick={() => exportFile('tsv')} />
+            <SideAction label="디자인 내보내기" icon={Code2} compact={!sidebarOpen} disabled={!selected || busy} onClick={() => void exportAnkiDesign()} />
+            <SideAction label="다른 이름으로 APKG 저장" icon={HardDrive} compact={!sidebarOpen} disabled={!selected || busy} onClick={() => exportFile('bundle')} />
             {sidebarOpen && <div className="sidebar-version mx-2 mt-4 border-t border-white/[.07] pt-3 text-[10px] leading-5 text-slate-600"><p>v{__APP_VERSION__}</p><p>© 2026 Bae Gichan</p></div>}
           </div>
         </div>
@@ -525,7 +544,7 @@ function App() {
           </div>
           <div className="flex shrink-0 items-center gap-2">{workspace && <><button onClick={() => void saveAll()} disabled={busy || !unsavedWork} className={`inline-flex h-9 items-center gap-2 rounded-xl px-3 text-xs font-semibold transition lg:h-10 lg:px-4 ${unsavedWork ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-500/20' : 'border border-slate-200 bg-white text-slate-400'}`}>{busy ? <LoaderCircle className="animate-spin" size={16} /> : <Save size={16} />}{unsavedWork ? '저장' : '저장됨'}<span className="hidden text-[10px] opacity-65 lg:inline">Ctrl+S</span></button><div ref={newWorkMenuRef} className="relative"><button onClick={() => setNewWorkMenuOpen((open) => !open)} disabled={busy} className="inline-flex h-9 items-center gap-2 rounded-xl bg-[#11182a] px-3 text-xs font-semibold text-white transition hover:bg-[#202b45] lg:h-10 lg:px-4"><Plus size={16} /><span>새 작업</span><ChevronDown size={14} className={`transition ${newWorkMenuOpen ? 'rotate-180' : ''}`} /></button>{newWorkMenuOpen && <div className="absolute right-0 top-[calc(100%+8px)] z-[75] w-64 overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl"><button onClick={() => { setNewWorkMenuOpen(false); requestTableImport() }} className="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition hover:bg-indigo-50"><span className="grid h-9 w-9 place-items-center rounded-lg bg-indigo-100 text-indigo-600"><FileSpreadsheet size={17} /></span><span><b className="block text-sm text-slate-800">표 데이터에서 새 덱 만들기</b><small className="block pt-0.5 text-xs text-slate-500">Excel · CSV · TSV · TXT</small></span></button><button onClick={() => { setNewWorkMenuOpen(false); choosePackage() }} className="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition hover:bg-slate-50"><span className="grid h-9 w-9 place-items-center rounded-lg bg-slate-100 text-slate-600"><FolderOpen size={17} /></span><span><b className="block text-sm text-slate-800">기존 파일 불러오기</b><small className="block pt-0.5 text-xs text-slate-500">APKG · 편집 프로젝트</small></span></button></div>}</div></>}</div>
         </header>
-        <div className={`min-h-0 flex-1 px-3 ${page === 'preview' ? 'pb-0' : 'pb-4'} ${!workspace || page === 'design' || page === 'media' || page === 'preview' ? 'overflow-hidden' : 'overflow-y-auto'}`}>{!workspace ? <Welcome onOpen={choosePackage} busy={busy} dragActive={dragActive} /> : page === 'overview' ? <OverviewPage workspace={workspace} selected={selected} onPage={setPage} onSelect={(id) => { void selectNoteType(id) }} onDeleteNoteType={(id) => mutate(() => api.deleteNoteType(id), '빈 노트 유형을 제거했습니다. 저장하면 APKG에 반영됩니다.')} onMoveNotes={async (fromId, toId, mapping) => { try { const result = await api.moveNotes(fromId, toId, mapping); hydrate(result.workspace); setDirty(true); notify(`${result.moved.toLocaleString()}개 카드를 옮겼습니다.`); } catch (caught) { setError(caught instanceof Error ? caught.message : '카드를 옮기지 못했습니다.'); throw caught } }} /> : page === 'data' ? <DataPage noteType={selected} onUpdate={updateCell} /> : page === 'fields' ? <FieldsPage noteType={selected} onRename={async (order, name) => { await mutate(() => api.updateField(selected!.id, order, name)) }} onAdd={async (name) => { await mutate(() => api.addField(selected!.id, name)) }} onDelete={async (order) => { await mutate(() => api.deleteField(selected!.id, order)) }} onReorder={async (order, newOrder) => { await mutate(() => api.reorderField(selected!.id, order, newOrder)) }} onMove={async (order, destination, mode) => { const result = await api.moveFieldContents(selected!.id, order, destination, mode); hydrate(result.workspace); setDirty(true); notify(`${result.changed.toLocaleString()}개 노트에서 내용을 이동했습니다.`); return result.changed }} onClone={async (name) => { await mutate(async () => { const next = await api.cloneNoteType(selected!.id, name, true); setPage('overview'); return next }, '카드를 새 노트 유형으로 옮겼습니다. 저장하면 APKG에 반영됩니다.') }} /> : page === 'media' ? <MediaPage onExport={(mediaType) => exportFile('media', mediaType)} onExportSelected={(storedNames) => exportFile('media', undefined, storedNames)} notify={notify} /> : page === 'design' ? <DesignPage noteType={selected} index={templateIndex} setIndex={setTemplateIndex} drafts={designDrafts} setDrafts={setDesignDrafts} onSave={(mode, value) => mutate(() => mode === 'css' ? api.updateCss(selected!.id, value) : api.updateTemplate(selected!.id, templateIndex, { [mode]: value }), '카드 디자인을 적용했습니다.')} onImportDesign={() => void importAnkiDesign()} notify={notify} /> : <PreviewPage noteType={selected} templateIndex={templateIndex} previewState={previewState} previewHtml={activePreviewHtml} onSide={(side) => dispatchPreview({ type: 'select-side', side })} onNavigate={(delta) => dispatchPreview({ type: 'navigate', delta, total: selected?.notes.length ?? 0 })} clozeCards={clozeCards} onCloze={(ordinal) => dispatchPreview({ type: 'select-cloze', ordinal })} />}</div>
+        <div className={`min-h-0 flex-1 px-3 ${page === 'preview' ? 'pb-0' : 'pb-4'} ${!workspace || page === 'design' || page === 'media' || page === 'preview' ? 'overflow-hidden' : 'overflow-y-auto'}`}>{!workspace ? <Welcome onOpen={choosePackage} busy={busy} dragActive={dragActive} /> : page === 'overview' ? <OverviewPage workspace={workspace} selected={selected} onPage={setPage} onSelect={(id) => { void selectNoteType(id) }} onDeleteNoteType={(id) => mutate(() => api.deleteNoteType(id), '빈 노트 유형을 제거했습니다. 저장하면 APKG에 반영됩니다.')} onMoveNotes={async (fromId, toId, mapping) => { try { const result = await api.moveNotes(fromId, toId, mapping); hydrate(result.workspace); setDirty(true); notify(`${result.moved.toLocaleString()}개 카드를 옮겼습니다.`); } catch (caught) { setError(caught instanceof Error ? caught.message : '카드를 옮기지 못했습니다.'); throw caught } }} /> : page === 'data' ? <DataPage noteType={selected} onUpdate={updateCell} /> : page === 'fields' ? <FieldsPage noteType={selected} onRename={async (order, name) => { await mutate(() => api.updateField(selected!.id, order, name)) }} onAdd={async (name) => { await mutate(() => api.addField(selected!.id, name)) }} onDelete={async (order, expectedName) => { await mutate(() => api.deleteField(selected!.id, order, expectedName)) }} onReorder={async (order, newOrder) => { await mutate(() => api.reorderField(selected!.id, order, newOrder)) }} onMove={async (order, destination, mode) => { const result = await api.moveFieldContents(selected!.id, order, destination, mode); hydrate(result.workspace); setDirty(true); notify(`${result.changed.toLocaleString()}개 노트에서 내용을 이동했습니다.`); return result.changed }} onClone={async (name) => { await mutate(async () => { const next = await api.cloneNoteType(selected!.id, name, true); setPage('overview'); return next }, '카드를 새 노트 유형으로 옮겼습니다. 저장하면 APKG에 반영됩니다.') }} /> : page === 'media' ? <MediaPage key={mediaRevision} saving={busy} onExport={(mediaType) => exportFile('media', mediaType)} onExportSelected={(storedNames) => exportFile('media', undefined, storedNames)} notify={notify} /> : page === 'design' ? <DesignPage noteType={selected} index={templateIndex} setIndex={setTemplateIndex} drafts={designDrafts} setDrafts={setDesignDrafts} onSave={(mode, value) => mutate(() => mode === 'css' ? api.updateCss(selected!.id, value) : api.updateTemplate(selected!.id, templateIndex, { [mode]: value }), '카드 디자인을 적용했습니다.')} onImportDesign={() => void importAnkiDesign()} notify={notify} /> : <PreviewPage noteType={selected} templateIndex={templateIndex} previewState={previewState} previewHtml={activePreviewHtml} onSide={(side) => dispatchPreview({ type: 'select-side', side })} onNavigate={(delta) => dispatchPreview({ type: 'navigate', delta, total: selected?.notes.length ?? 0 })} clozeCards={clozeCards} onCloze={(ordinal) => dispatchPreview({ type: 'select-cloze', ordinal })} />}</div>
       </section>
     </div>
     {toast && <div className={`fixed bottom-7 left-1/2 z-[70] -translate-x-1/2 rounded-xl bg-[#0b1426] px-5 py-3 text-sm font-semibold text-white shadow-2xl ring-1 ring-white/10 transition-opacity duration-300 ${toastVisible ? 'opacity-100' : 'opacity-0'}`}><span className="mr-2 text-emerald-400">✓</span>{toast}</div>}

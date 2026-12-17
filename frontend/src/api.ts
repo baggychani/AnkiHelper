@@ -146,8 +146,8 @@ export const api = {
     request<Workspace>(`/api/note-types/${noteTypeId}/fields/${order}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
   addField: (noteTypeId: string, name: string) =>
     request<Workspace>(`/api/note-types/${noteTypeId}/fields`, { method: 'POST', body: JSON.stringify({ name }) }),
-  deleteField: (noteTypeId: string, order: number) =>
-    request<Workspace>(`/api/note-types/${noteTypeId}/fields/${order}`, { method: 'DELETE' }),
+  deleteField: (noteTypeId: string, order: number, expectedName: string) =>
+    request<Workspace>(`/api/note-types/${noteTypeId}/fields/${order}?expected_name=${encodeURIComponent(expectedName)}`, { method: 'DELETE' }),
   reorderField: (noteTypeId: string, order: number, newOrder: number) =>
     request<Workspace>(`/api/note-types/${noteTypeId}/fields/${order}/reorder`, {
       method: 'POST',
@@ -188,15 +188,27 @@ export const api = {
     }),
   savePackage: (path?: string) =>
     request<{ workspace: Workspace; saved_to: string; backup: string | null }>('/api/packages/save', { method: 'POST', body: JSON.stringify({ path: path ?? null }) }),
+  copyPackage: (path: string) =>
+    request<{ saved_to: string }>('/api/packages/copy', { method: 'POST', body: JSON.stringify({ path }) }),
   media: () => request<MediaItem[]>('/api/media'),
   mediaHealth: () => request<MediaHealth>('/api/media/health'),
   importMedia: (paths: string[], templateAsset = false) => request<{ workspace: Workspace; items: MediaItem[] }>('/api/media/import', { method: 'POST', body: JSON.stringify({ paths, template_asset: templateAsset }) }),
-  renameMedia: (storedName: string, name: string) => request<{ workspace: Workspace; item: MediaItem; old_name: string; new_name: string }>(`/api/media/${encodeURIComponent(storedName)}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
-  deleteMedia: (storedName: string, force = false) => request<{ workspace: Workspace }>(`/api/media/${encodeURIComponent(storedName)}?force=${force}`, { method: 'DELETE' }),
+  renameMedia: (storedName: string, name: string, expectedName: string) =>
+    request<{ workspace: Workspace; item: MediaItem; old_name: string; new_name: string }>(`/api/media/${encodeURIComponent(storedName)}`, {
+      method: 'PATCH', body: JSON.stringify({ name, expected_name: expectedName }),
+    }),
+  deleteMedia: (storedName: string, force: boolean, expectedName: string) =>
+    request<{ workspace: Workspace }>(`/api/media/${encodeURIComponent(storedName)}?force=${force}&expected_name=${encodeURIComponent(expectedName)}`, { method: 'DELETE' }),
   // One request for many files: the engine scans the deck for references once
   // instead of once per file.
-  deleteMediaFiles: (storedNames: string[], force = false) => request<{ workspace: Workspace }>('/api/media/delete', { method: 'POST', body: JSON.stringify({ stored_names: storedNames, force }) }),
-  mediaUrl: (storedName: string) => withAccessToken(`${base}/api/media/${encodeURIComponent(storedName)}`),
+  deleteMediaFiles: (storedNames: string[], force: boolean, expectedNames: Record<string, string>) =>
+    request<{ workspace: Workspace }>('/api/media/delete', {
+      method: 'POST', body: JSON.stringify({ stored_names: storedNames, force, expected_names: expectedNames }),
+    }),
+  mediaUrl: (storedName: string, expectedName?: string) => {
+    const query = expectedName === undefined ? '' : `?expected_name=${encodeURIComponent(expectedName)}`
+    return withAccessToken(`${base}/api/media/${encodeURIComponent(storedName)}${query}`)
+  },
   importProject: (path: string) => request<{ workspace: Workspace; note_type_id: string }>('/api/projects/import', { method: 'POST', body: JSON.stringify({ path }) }),
   preview: (noteTypeId: string, templateIndex: number, side: 'front' | 'back', noteIndex: number, clozeOrdinal = 0, signal?: AbortSignal) =>
     request<{ html: string; cloze_ordinals: number[]; cloze_ordinal: number }>(`/api/note-types/${noteTypeId}/preview?template_index=${templateIndex}&side=${side}&note_index=${noteIndex}&cloze_ordinal=${clozeOrdinal}`, { signal }),
@@ -208,7 +220,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ path, field_mapping: fieldMapping, overwrite_media: overwriteMedia }),
     }),
-  exportUrl: (kind: 'tsv' | 'design' | 'bundle' | 'media' | 'project', noteTypeId: string, mediaType?: MediaKind, storedNames?: string[]) => {
+  exportUrl: (kind: 'tsv' | 'design' | 'media' | 'project', noteTypeId: string, mediaType?: MediaKind, storedNames?: string[]) => {
     const params = new URLSearchParams()
     if (kind === 'media' && mediaType) params.set('media_type', mediaType)
     if (kind === 'media' && storedNames?.length) storedNames.forEach((name) => params.append('names', name))

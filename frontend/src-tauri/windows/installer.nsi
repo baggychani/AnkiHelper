@@ -76,25 +76,29 @@ Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
 
-; Stop sidecar and legacy main binaries before overwrite. A crashed UI often leaves
-; anki-helper-backend.exe running, which blocks NSIS from updating files in $INSTDIR.
-!macro KillAnkiHelperLeftovers
+; Use the same process checks as Tauri, but never force-close an editor.
+; Tauri's CheckIfAppIsRunning otherwise kills automatically in silent/passive mode.
+!macro RequireProcessClosed executableName
   !if "${INSTALLMODE}" == "currentUser"
-    nsis_tauri_utils::KillProcessCurrentUser "anki-helper-backend.exe"
-    Pop $R9
-    nsis_tauri_utils::KillProcessCurrentUser "anki-helper.exe"
-    Pop $R9
-    nsis_tauri_utils::KillProcessCurrentUser "Anki-Helper.exe"
-    Pop $R9
+    nsis_tauri_utils::FindProcessCurrentUser "${executableName}"
   !else
-    nsis_tauri_utils::KillProcess "anki-helper-backend.exe"
-    Pop $R9
-    nsis_tauri_utils::KillProcess "anki-helper.exe"
-    Pop $R9
-    nsis_tauri_utils::KillProcess "Anki-Helper.exe"
-    Pop $R9
+    nsis_tauri_utils::FindProcess "${executableName}"
   !endif
-  Sleep 500
+  Pop $R9
+  ${If} $R9 = 0
+    ${If} $PassiveMode != 1
+      MessageBox MB_ICONEXCLAMATION|MB_OK "$(closeBeforeSetup)" /SD IDOK
+    ${EndIf}
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
+!macroend
+
+!macro RequireAnkiHelperClosed
+  !insertmacro RequireProcessClosed "${MAINBINARYNAME}.exe"
+  !insertmacro RequireProcessClosed "Anki-Helper.exe"
+  !insertmacro RequireProcessClosed "Anki Helper.exe"
+  !insertmacro RequireProcessClosed "anki-helper-backend.exe"
 !macroend
 
 Name "${PRODUCTNAME}"
@@ -336,6 +340,8 @@ Function PageLeaveReinstall
  ${EndIf}
 
  reinst_uninstall:
+ ; The previous version's silent uninstaller may terminate open sessions.
+ !insertmacro RequireAnkiHelperClosed
  HideWindow
  ClearErrors
 
@@ -464,6 +470,8 @@ FunctionEnd
 {{#each language_files}}
  !include "{{this}}"
 {{/each}}
+LangString closeBeforeSetup ${LANG_KOREAN} "Anki Helper가 실행 중입니다. 작업을 저장하고 프로그램을 종료한 뒤 다시 시도하세요."
+LangString closeBeforeSetup ${LANG_ENGLISH} "Anki Helper is running. Save your work and close the application before trying again."
 
 Function .onInit
  ${GetOptions} $CMDLINE "/P" $PassiveMode
@@ -631,8 +639,7 @@ Section Install
  !insertmacro NSIS_HOOK_PREINSTALL
  !endif
 
- !insertmacro KillAnkiHelperLeftovers
- !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+ !insertmacro RequireAnkiHelperClosed
 
  ; Always install under MAINBINARYNAME, regardless of the source filename.
  File "/oname=${MAINBINARYNAME}.exe" "${MAINBINARYSRCPATH}"
@@ -779,8 +786,7 @@ Section Uninstall
  !insertmacro NSIS_HOOK_PREUNINSTALL
  !endif
 
- !insertmacro KillAnkiHelperLeftovers
- !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+ !insertmacro RequireAnkiHelperClosed
 
  ; Delete the app directory and its content from disk
  ; Copy main executable

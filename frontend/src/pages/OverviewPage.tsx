@@ -33,6 +33,7 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
   const [mapping, setMapping] = useState<Record<number, number>>({})
   const [activeSource, setActiveSource] = useState<number | null>(null)
   const [busyMove, setBusyMove] = useState(false)
+  const [discardedFields, setDiscardedFields] = useState<string[]>([])
   const [deletingType, setDeletingType] = useState<NoteType | null>(null)
   const mapRef = useRef<HTMLDivElement | null>(null)
   const [lineBox, setLineBox] = useState({ width: 0, height: 0 })
@@ -56,6 +57,29 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
     setActiveSource(null)
   }
 
+  const moveNotes = async () => {
+    if (!movingFrom || !movingTo || busyMove) return
+    setDiscardedFields([])
+    setBusyMove(true)
+    try {
+      await onMoveNotes(movingFrom.id, movingTo.id, mapping)
+      onSelect(movingTo.id)
+      closeMove()
+    } catch {
+      // The parent reports the failure. Keep the mapping available for correction.
+    } finally {
+      setBusyMove(false)
+    }
+  }
+
+  const requestMove = () => {
+    if (!movingFrom || !movingTo || busyMove) return
+    const lost = movingFrom.fields
+      .filter((field) => mapping[field.order] === undefined && movingFrom.notes.some((row) => row[field.order]))
+      .map((field) => field.name)
+    if (lost.length) setDiscardedFields(lost)
+    else void moveNotes()
+  }
 
   const chooseDestination = (item: NoteType) => {
     if (!movingFrom) return
@@ -167,16 +191,7 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
             <button onClick={() => { setMovingTo(null); setMapping({}); setActiveSource(null) }} className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-600">뒤로</button>
             <button
               disabled={busyMove || Object.keys(mapping).length === 0}
-              onClick={async () => {
-                setBusyMove(true)
-                try {
-                  await onMoveNotes(movingFrom.id, movingTo.id, mapping)
-                  onSelect(movingTo.id)
-                  closeMove()
-                } finally {
-                  setBusyMove(false)
-                }
-              }}
+              onClick={requestMove}
               className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
             >
               {busyMove ? '이동 중…' : `${movingFrom.notes.length.toLocaleString()}개 카드 이동`}
@@ -186,6 +201,21 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
       </Dialog>
     )}
 
+    {discardedFields.length > 0 && (
+      <Modal
+        title="연결하지 않은 필드의 내용을 삭제할까요?"
+        description={<>
+          아래 필드에 내용이 있습니다. 이동하면 이 필드의 값은 모두 사라집니다. 취소하면 필드를 다시 연결할 수 있습니다.
+          <ul className="mt-3 max-h-36 list-disc overflow-auto break-words pl-5 font-semibold text-slate-800">
+            {discardedFields.map((name) => <li key={name}>{name}</li>)}
+          </ul>
+        </>}
+        tone="danger"
+        confirmLabel="내용 삭제 후 이동"
+        onCancel={() => setDiscardedFields([])}
+        onConfirm={moveNotes}
+      />
+    )}
     {deletingType && (
       <Modal
         title={`‘${deletingType.name}’ 노트 유형을 제거할까요?`}

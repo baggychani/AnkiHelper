@@ -19,7 +19,6 @@ import re
 import secrets
 import sqlite3
 import zipfile
-from copy import deepcopy
 from dataclasses import asdict, dataclass, field as dataclass_field
 from functools import partial
 from pathlib import Path
@@ -68,7 +67,7 @@ from .anki_package import (
     rename_media,
     render_template,
     reorder_field,
-    save_apkg,
+    write_apkg_snapshot,
     save_as_note_type,
     split_field_content,
     template_field_names,
@@ -94,7 +93,7 @@ async def lifespan(application: FastAPI):
         yield
     finally:
         state: BackendState = application.state.workspace
-        _cleanup_ephemeral_package(state.package, state.requires_save_as)
+        _cleanup_ephemeral_package(state.package)
         state.package = None
         state.selected_note_type_id = None
         state.requires_save_as = False
@@ -289,14 +288,14 @@ def _media_response(data: bytes, *, filename: str, range_header: str | None = No
     return Response(data[start:end + 1], status_code=206, media_type=media_type, headers=headers)
 
 
-def _cleanup_ephemeral_package(package: DeckPackage | None, requires_save_as: bool) -> None:
+def _cleanup_ephemeral_package(package: DeckPackage | None) -> None:
     """Remove only package copies that this process staged in the temp directory."""
     if package is None:
         return
     for staged_path in package.pending_media.values():
         staged_path.unlink(missing_ok=True)
     package.pending_media.clear()
-    if not requires_save_as:
+    if not package.owns_temporary_source:
         return
     source = package.source
     try:
@@ -366,11 +365,13 @@ class MediaImportRequest(BaseModel):
 
 class MediaRenameRequest(BaseModel):
     name: str
+    expected_name: str | None = None
 
 
 class MediaDeleteRequest(BaseModel):
     stored_names: list[str]
     force: bool = False
+    expected_names: dict[str, str] | None = None
 
 
 class ImportProjectRequest(BaseModel):
@@ -762,7 +763,7 @@ def open_package(payload: OpenPackageRequest) -> dict:
     source = Path(payload.path)
     if not source.is_file():
         raise HTTPException(status_code=400, detail="선택한 파일을 찾을 수 없습니다.")
-    previous_package, previous_requires_save_as = state.package, state.requires_save_as
+    previous_package = state.package
     staged_source: Path | None = None
     try:
         if source.suffix.lower() == ".zip":
@@ -774,7 +775,9 @@ def open_package(payload: OpenPackageRequest) -> dict:
                 temporary.close()
                 staged_source = Path(temporary.name)
             package = read_apkg(staged_source)
+            package.owns_temporary_source = True
             import_project(package, source)
+            package.display_name = f"{source.stem}.apkg" if source.stem.strip() else "Anki.apkg"
             requires_save_as = True
         else:
             package = read_apkg(source)
@@ -786,7 +789,7 @@ def open_package(payload: OpenPackageRequest) -> dict:
     state.package = package
     state.requires_save_as = requires_save_as
     _rotate_preview_token(state)
-    _cleanup_ephemeral_package(previous_package, previous_requires_save_as)
+    _cleanup_ephemeral_package(previous_package)
     state.selected_note_type_id = package.note_types[0].id if package.note_types else None
     return _workspace_data(state) or {}
 
@@ -841,7 +844,7 @@ def create_from_table(payload: TableCreateRequest) -> dict:
     if not source.is_file():
         raise HTTPException(status_code=400, detail="선택한 파일을 찾을 수 없습니다.")
     template_temporary: Path | None = None
-    previous_package, previous_requires_save_as = state.package, state.requires_save_as
+    previous_package = state.package
     try:
         table = inspect_table_source(source, payload.sheet_name)
         rows = table.rows[1:] if payload.first_row_is_header else table.rows
@@ -890,12 +893,36 @@ def create_from_table(payload: TableCreateRequest) -> dict:
     finally:
         if template_temporary:
             template_temporary.unlink(missing_ok=True)
+    package.owns_temporary_source = True
     state.package = package
     state.requires_save_as = True
     _rotate_preview_token(state)
-    _cleanup_ephemeral_package(previous_package, previous_requires_save_as)
+    _cleanup_ephemeral_package(previous_package)
     state.selected_note_type_id = package.note_types[0].id
     return _workspace_data(state) or {}
+
+
+def _validate_copy_path(package: DeckPackage, destination: Path) -> None:
+    if destination.suffix.lower() != ".apkg":
+        raise HTTPException(status_code=400, detail="APKG 형식으로만 저장할 수 있습니다.")
+    if destination.resolve() == package.source.resolve() or (destination.exists() and destination.samefile(package.source)):
+        raise HTTPException(status_code=409, detail="열린 APKG를 덮어쓸 수 없습니다. 사본을 저장할 다른 경로를 선택해 주세요.")
+
+
+@app.post("/api/packages/copy")
+def copy_package(payload: SavePackageRequest) -> dict:
+    package = _backend_state().package
+    if package is None:
+        raise HTTPException(status_code=404, detail="먼저 APKG 파일을 열어주세요.")
+    if not payload.path:
+        raise HTTPException(status_code=400, detail="사본을 저장할 경로를 선택해 주세요.")
+    destination = Path(payload.path)
+    try:
+        _validate_copy_path(package, destination)
+        write_apkg_snapshot(package, destination)
+    except (OSError, sqlite3.DatabaseError, zipfile.BadZipFile, ApkgReadError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"APKG 사본을 저장하지 못했습니다: {exc}") from exc
+    return {"saved_to": str(destination)}
 
 
 @app.post("/api/packages/save")
@@ -909,22 +936,19 @@ def save_package(payload: SavePackageRequest) -> dict:
         raise HTTPException(status_code=400, detail="편집 프로젝트는 처음 저장할 APKG 위치를 선택해야 합니다.")
     if destination.suffix.lower() != ".apkg":
         raise HTTPException(status_code=400, detail="APKG 형식으로만 저장할 수 있습니다.")
-    selected_name = next((item.name for item in package.note_types if item.id == state.selected_note_type_id), None)
-    previous_package, previous_requires_save_as = package, state.requires_save_as
+    selected_index = next((i for i, item in enumerate(package.note_types) if item.id == state.selected_note_type_id), 0)
     try:
-        target, backup = save_apkg(package, destination, backup=not state.requires_save_as)
-        state.package = read_apkg(target)
+        if state.requires_save_as:
+            _validate_copy_path(package, destination)
+        saved_package, backup = write_apkg_snapshot(package, destination, backup=not state.requires_save_as)
+        state.package = saved_package
         state.requires_save_as = False
     except (OSError, sqlite3.DatabaseError, zipfile.BadZipFile, ApkgReadError, ValueError) as exc:
         raise HTTPException(status_code=500, detail=f"APKG 저장에 실패했습니다: {exc}") from exc
-    _cleanup_ephemeral_package(previous_package, previous_requires_save_as)
-    saved_package = state.package
-    if selected_name and saved_package:
-        state.selected_note_type_id = next(
-            (item.id for item in saved_package.note_types if item.name == selected_name),
-            saved_package.note_types[0].id if saved_package.note_types else None,
-        )
-    return {"workspace": _workspace_data(state), "saved_to": str(target), "backup": str(backup) if backup else None}
+    _cleanup_ephemeral_package(package)
+    _rotate_preview_token(state)
+    state.selected_note_type_id = saved_package.note_types[selected_index].id if saved_package.note_types else None
+    return {"workspace": _workspace_data(state), "saved_to": str(destination), "backup": str(backup) if backup else None}
 
 
 @app.get("/api/media")
@@ -958,6 +982,11 @@ def add_media(payload: MediaImportRequest) -> dict:
     return {"workspace": _workspace_data(state), "items": added}
 
 
+def _check_media_identity(package: DeckPackage, stored_name: str, expected_name: str | None) -> None:
+    if expected_name is not None and package.media.get(stored_name) != expected_name:
+        raise HTTPException(status_code=409, detail="저장 후 미디어 목록이 바뀌었습니다. 파일을 다시 선택해 주세요.")
+
+
 @app.patch("/api/media/{stored_name}")
 def rename_media_file(stored_name: str, payload: MediaRenameRequest) -> dict:
     state = _backend_state()
@@ -966,6 +995,7 @@ def rename_media_file(stored_name: str, payload: MediaRenameRequest) -> dict:
         raise HTTPException(status_code=404, detail="먼저 APKG 파일을 열어주세요.")
     if stored_name not in package.media:
         raise HTTPException(status_code=404, detail="미디어 파일을 찾지 못했습니다.")
+    _check_media_identity(package, stored_name, payload.expected_name)
     old_name = package.media[stored_name]
     try:
         item = rename_media(package, stored_name, payload.name)
@@ -988,6 +1018,11 @@ def delete_media_files(payload: MediaDeleteRequest) -> dict:
         raise HTTPException(status_code=404, detail="먼저 APKG 파일을 열어주세요.")
     if not payload.stored_names:
         raise HTTPException(status_code=400, detail="삭제할 미디어 파일을 선택해주세요.")
+    if payload.expected_names is not None:
+        for stored_name in payload.stored_names:
+            if stored_name not in payload.expected_names:
+                raise HTTPException(status_code=400, detail="선택한 파일 이름이 누락되었습니다.")
+            _check_media_identity(package, stored_name, payload.expected_names[stored_name])
     names = {item["stored_name"]: item["name"] for item in media_items(package)}
     unknown = [stored_name for stored_name in payload.stored_names if stored_name not in names]
     if unknown:
@@ -1010,7 +1045,7 @@ def delete_media_files(payload: MediaDeleteRequest) -> dict:
 
 
 @app.delete("/api/media/{stored_name}")
-def delete_media(stored_name: str, force: bool = False) -> dict:
+def delete_media(stored_name: str, force: bool = False, expected_name: str | None = None) -> dict:
     state = _backend_state()
     package = state.package
     if package is None:
@@ -1018,6 +1053,7 @@ def delete_media(stored_name: str, force: bool = False) -> dict:
     item = next((entry for entry in media_items(package) if entry["stored_name"] == stored_name), None)
     if item is None:
         raise HTTPException(status_code=404, detail="미디어 파일을 찾지 못했습니다.")
+    _check_media_identity(package, stored_name, expected_name)
     references = media_references_for(package, item["name"])
     if references and not force:
         locations = ", ".join(reference["location"] for reference in references[:3])
@@ -1031,13 +1067,14 @@ def delete_media(stored_name: str, force: bool = False) -> dict:
 
 
 @app.get("/api/media/{stored_name}")
-def download_media(stored_name: str, request: Request) -> Response:
+def download_media(stored_name: str, request: Request, expected_name: str | None = None) -> Response:
     package = _backend_state().package
     if package is None:
         raise HTTPException(status_code=404, detail="먼저 APKG 파일을 열어주세요.")
     item = next((entry for entry in media_items(package) if entry["stored_name"] == stored_name), None)
     if item is None:
         raise HTTPException(status_code=404, detail="미디어 파일을 찾지 못했습니다.")
+    _check_media_identity(package, stored_name, expected_name)
     staged_path = package.pending_media.get(stored_name)
     if staged_path and staged_path.is_file():
         data = staged_path.read_bytes()
@@ -1138,7 +1175,7 @@ def add_field(note_type_id: str, payload: FieldCreate) -> dict:
 
 
 @app.delete("/api/note-types/{note_type_id}/fields/{field_order}")
-def delete_field(note_type_id: str, field_order: int) -> dict:
+def delete_field(note_type_id: str, field_order: int, expected_name: str | None = None) -> dict:
     note_type = _get_note_type(note_type_id)
     if len(note_type.fields) <= 1:
         raise HTTPException(status_code=400, detail="필드는 하나 이상 남겨야 합니다.")
@@ -1146,6 +1183,8 @@ def delete_field(note_type_id: str, field_order: int) -> dict:
     if field_index is None:
         raise HTTPException(status_code=404, detail="필드를 찾지 못했습니다.")
     old_name = note_type.fields[field_index].name
+    if expected_name is not None and old_name != expected_name:
+        raise HTTPException(status_code=409, detail="필드 순서가 변경되었습니다. 삭제할 필드를 다시 선택해 주세요.")
     del note_type.fields[field_index]
     for index, field in enumerate(note_type.fields):
         field.order = index
@@ -1466,8 +1505,8 @@ def download_export(
         else:
             if package is None:  # Protected by _get_note_type; keep type check explicit.
                 raise HTTPException(status_code=404, detail="패키지를 찾지 못했습니다.")
-            save_apkg(deepcopy(package), target, backup=False)
-    except ValueError as exc:
+            write_apkg_snapshot(package, target)
+    except (OSError, sqlite3.DatabaseError, zipfile.BadZipFile, ApkgReadError, ValueError) as exc:
         target.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _temporary_file_response(target, filename=filename, media_type="application/octet-stream")

@@ -57,6 +57,41 @@ describe('OverviewPage note type deletion', () => {
 })
 
 describe('OverviewPage move-cards flow', () => {
+  async function preparePartialMove(extra: string) {
+    const user = userEvent.setup()
+    const onMoveNotes = vi.fn().mockResolvedValue(undefined)
+    const source = {
+      ...basicType,
+      fields: [...basicType.fields, { name: 'Audio', order: 2 }, { name: 'Empty field', order: 3 }],
+      notes: [['q1', 'a1', '', ''], ['q2', 'a2', extra, '']],
+    }
+    render(<OverviewPage workspace={{ ...workspace, note_types: [source, emptyType] }} selected={source} onPage={vi.fn()} onSelect={vi.fn()} onDeleteNoteType={vi.fn()} onMoveNotes={onMoveNotes} />)
+    await user.click(screen.getAllByTitle('카드 이동')[0])
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: /Empty/ }))
+    await user.click(screen.getByRole('button', { name: '2개 카드 이동' }))
+    return { user, onMoveNotes }
+  }
+
+  it('lists only populated unmapped fields and waits for explicit consent before discarding them', async () => {
+    const { user, onMoveNotes } = await preparePartialMove('[sound:answer.mp3]')
+    const warning = screen.getByRole('dialog', { name: '연결하지 않은 필드의 내용을 삭제할까요?' })
+    expect(within(warning).getByText('Audio')).toBeTruthy()
+    expect(within(warning).queryByText('Empty field')).toBeNull()
+    expect(onMoveNotes).not.toHaveBeenCalled()
+    await user.click(within(warning).getByRole('button', { name: '취소' }))
+    expect(onMoveNotes).not.toHaveBeenCalled()
+    expect(screen.getByRole('dialog', { name: '필드 연결' })).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: '2개 카드 이동' }))
+    await user.click(screen.getByRole('button', { name: '내용 삭제 후 이동' }))
+    expect(onMoveNotes).toHaveBeenCalledOnce()
+    expect(onMoveNotes).toHaveBeenCalledWith('nt-basic', 'nt-empty', { 0: 0, 1: 1 })
+  })
+
+  it('does not prompt for empty unmapped fields', async () => {
+    const { onMoveNotes } = await preparePartialMove('')
+    expect(onMoveNotes).toHaveBeenCalledOnce()
+  })
+
   it('auto-maps same-named fields and moves cards to the chosen destination', async () => {
     const user = userEvent.setup()
     const onMoveNotes = vi.fn().mockResolvedValue(undefined)

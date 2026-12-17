@@ -9,7 +9,7 @@ export function FieldsPage({ noteType, onRename, onAdd, onDelete, onReorder, onM
   noteType?: NoteType
   onRename: (order: number, name: string) => Promise<void>
   onAdd: (name: string) => Promise<void>
-  onDelete: (order: number) => Promise<void>
+  onDelete: (order: number, expectedName: string) => Promise<void>
   onReorder: (order: number, newOrder: number) => Promise<void>
   onMove: (order: number, destination: number, mode: 'text' | 'media' | 'all') => Promise<number>
   onClone: (name: string) => Promise<void>
@@ -17,6 +17,7 @@ export function FieldsPage({ noteType, onRename, onAdd, onDelete, onReorder, onM
   const [newName, setNewName] = useState('')
   const [cloneName, setCloneName] = useState('')
   const [deleting, setDeleting] = useState<Field | null>(null)
+  const [busyDelete, setBusyDelete] = useState(false)
   const [moving, setMoving] = useState<Field | null>(null)
   const [moveStep, setMoveStep] = useState<'destination' | 'payload' | 'confirm'>('destination')
   const [destination, setDestination] = useState<Field | null>(null)
@@ -157,7 +158,23 @@ export function FieldsPage({ noteType, onRename, onAdd, onDelete, onReorder, onM
       </div>
     </Card>
 
-    {deleting && <Modal title={`‘${deleting.name}’ 필드를 삭제할까요?`} description={filled ? `${filled.toLocaleString()}개 노트에 내용이 있습니다. 필드 값과 템플릿 참조가 함께 삭제되며 저장 후에는 백업으로만 복구할 수 있습니다.` : '비어 있는 필드입니다. 템플릿의 필드 참조도 함께 삭제됩니다.'} tone="danger" confirmLabel="필드 삭제" onCancel={() => setDeleting(null)} onConfirm={async () => { await onDelete(deleting.order); setDeleting(null) }} />}
+    {deleting && <Modal
+      title={`‘${deleting.name}’ 필드를 삭제할까요?`}
+      description={filled ? `${filled.toLocaleString()}개 노트에 내용이 있습니다. 필드 값과 템플릿 참조가 함께 삭제되며 저장 후에는 백업으로만 복구할 수 있습니다.` : '비어 있는 필드입니다. 템플릿의 필드 참조도 함께 삭제됩니다.'}
+      tone="danger"
+      confirmLabel={busyDelete ? '삭제 중…' : '필드 삭제'}
+      onCancel={busyDelete ? undefined : () => setDeleting(null)}
+      onConfirm={async () => {
+        if (busyDelete) return
+        setBusyDelete(true)
+        try {
+          await onDelete(deleting.order, deleting.name)
+          setDeleting(null)
+        } finally {
+          setBusyDelete(false)
+        }
+      }}
+    />}
 
     {moving && (
       <Dialog label="필드 내용 이동" onDismiss={busyMove ? undefined : closeMove}>

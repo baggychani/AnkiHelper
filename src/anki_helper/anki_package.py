@@ -15,7 +15,7 @@ import zlib
 from copy import deepcopy
 from datetime import datetime
 import zipfile
-from dataclasses import asdict, dataclass, field as dataclass_field
+from dataclasses import asdict, dataclass, field as dataclass_field, fields as dataclass_fields, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from urllib.parse import quote, unquote
@@ -98,6 +98,8 @@ class DeckPackage:
     # from a note type, so the preview keeps them beside the parsed note types.
     note_tags: dict[str, list[str]] = dataclass_field(default_factory=dict)
     deck_name: str | None = None
+    source_revision: tuple[int, int, int] | None = None
+    owns_temporary_source: bool = False
 
 
 class ApkgReadError(RuntimeError):
@@ -129,6 +131,11 @@ class MediaReference:
     side: Literal["front", "back"] | None = None
 
 
+def _file_revision(path: Path) -> tuple[int, int, int]:
+    stat = path.stat()
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
 def read_apkg(path: str | Path) -> DeckPackage:
     """Read the parts of an Anki package needed to edit and export a note type."""
     source = Path(path)
@@ -136,6 +143,7 @@ def read_apkg(path: str | Path) -> DeckPackage:
         raise ApkgReadError("APKG 파일만 열 수 있습니다.")
 
     try:
+        revision = _file_revision(source)
         archive = zipfile.ZipFile(source)
     except (OSError, zipfile.BadZipFile) as exc:
         raise ApkgReadError("손상되었거나 읽을 수 없는 APKG 파일입니다.") from exc
@@ -155,7 +163,9 @@ def read_apkg(path: str | Path) -> DeckPackage:
         with tempfile.NamedTemporaryFile(suffix=".anki2", delete=False) as temp:
             temp.write(database_bytes)
             temp_name = temp.name
-        return _read_legacy_collection(source, Path(temp_name), media, entries, db_name)
+        package = _read_legacy_collection(source, Path(temp_name), media, entries, db_name)
+        package.source_revision = revision
+        return package
     except sqlite3.DatabaseError as exc:
         raise ApkgReadError(
             "이 APKG의 컬렉션 형식을 읽지 못했습니다. Anki에서 '내보내기 → 구형 호환' 형식으로 다시 내보낸 뒤 열어 주세요."
@@ -197,6 +207,12 @@ def decode_media_payload(data: bytes) -> bytes:
     return _decompress_anki21b(data) if data.startswith(b"\x28\xb5\x2f\xfd") else data
 
 
+def _check_media_keys(keys) -> None:
+    # A media deletion must never target the collection or other ZIP metadata.
+    if any(not re.fullmatch(r"0|[1-9][0-9]*", key) for key in keys):
+        raise ValueError("미디어 인덱스에 잘못된 파일 번호가 있습니다.")
+
+
 def _read_media_map(archive: zipfile.ZipFile, entries: set[str]) -> dict[str, str]:
     if "media" not in entries:
         if any(name.isdigit() for name in entries):
@@ -213,6 +229,7 @@ def _read_media_map(archive: zipfile.ZipFile, entries: set[str]) -> dict[str, st
                 raise ValueError("미디어 인덱스가 예상한 형식이 아닙니다.")
             if any(not isinstance(name, str) or not name for name in raw.values()):
                 raise ValueError("미디어 파일 이름이 올바르지 않습니다.")
+            _check_media_keys(raw)
             output = raw
         except (UnicodeDecodeError, json.JSONDecodeError):
             if not compressed or "collection.anki21b" not in entries:
@@ -730,7 +747,8 @@ def save_as_note_type(package: DeckPackage, source: NoteType, name: str, *, move
     copied = deepcopy(source)
     copied.id = str(uuid4())
     copied.name = name
-    copied.source_id = source.id
+    # An intermediate clone may only have a workspace UUID, not a database row.
+    copied.source_id = source.source_id or source.id
     if move_cards:
         copied.notes = source.notes
         source.notes = []
@@ -766,8 +784,7 @@ def _purge_removed_note_types_legacy(connection: sqlite3.Connection, package: De
         if not str(removed_id).isdigit():
             continue
         mid = int(removed_id)
-        connection.execute("DELETE FROM cards WHERE nid IN (SELECT id FROM notes WHERE mid=?)", (mid,))
-        connection.execute("DELETE FROM notes WHERE mid=?", (mid,))
+        _require_empty_type(connection, mid)
     package.removed_note_type_ids.clear()
 
 
@@ -776,12 +793,16 @@ def _purge_removed_note_types_normalized(connection: sqlite3.Connection, package
         if not str(removed_id).isdigit():
             continue
         type_id = int(removed_id)
-        connection.execute("DELETE FROM cards WHERE nid IN (SELECT id FROM notes WHERE mid=?)", (type_id,))
-        connection.execute("DELETE FROM notes WHERE mid=?", (type_id,))
+        _require_empty_type(connection, type_id)
         connection.execute("DELETE FROM templates WHERE ntid=?", (type_id,))
         connection.execute("DELETE FROM fields WHERE ntid=?", (type_id,))
         connection.execute("DELETE FROM notetypes WHERE id=?", (type_id,))
     package.removed_note_type_ids.clear()
+
+
+def _require_empty_type(connection: sqlite3.Connection, type_id: int) -> None:
+    if connection.execute("SELECT 1 FROM notes WHERE mid=? LIMIT 1", (type_id,)).fetchone():
+        raise ValueError("제거할 노트 유형에 노트가 남아 있어 저장을 중단했습니다.")
 
 
 def _alloc_note_id(connection: sqlite3.Connection) -> int:
@@ -840,14 +861,13 @@ def _template_requirements(note_type: NoteType) -> list[list[Any]]:
 
 
 def _sync_template_cards(connection: sqlite3.Connection, note_ids: list[int], template_count: int, source_mid: str | None) -> None:
-    """Give every existing note one card per template, and drop cards for removed templates."""
+    """Add templates without ever deleting pre-existing cards and their history."""
     deck_id = _default_deck_id(connection)
     mod = int(datetime.now().timestamp())
     for note_id in note_ids:
         rows = connection.execute("SELECT id, ord FROM cards WHERE nid=?", (note_id,)).fetchall()
-        for card_id, ord_idx in rows:
-            if int(ord_idx) >= template_count:
-                connection.execute("DELETE FROM cards WHERE id=?", (card_id,))
+        if any(int(ord_idx) >= template_count for _card_id, ord_idx in rows):
+            raise ValueError("기존 카드와 학습 기록이 사라질 수 있어 저장을 중단했습니다.")
         existing = {int(ord_idx) for _card_id, ord_idx in rows if int(ord_idx) < template_count}
         for ord_idx in range(template_count):
             if ord_idx in existing:
@@ -864,67 +884,21 @@ def _sync_template_cards(connection: sqlite3.Connection, note_ids: list[int], te
             )
 
 
-def _sync_note_rows_legacy(connection: sqlite3.Connection, package: DeckPackage, note_type: NoteType, model_id: int) -> None:
-    key = str(model_id)
-    note_ids = list(package.note_ids.get(key, []))
-    mod = int(datetime.now().timestamp())
-    deck_id = _default_deck_id(connection)
-
-    if len(note_ids) > len(note_type.notes):
-        for note_id in note_ids[len(note_type.notes) :]:
-            connection.execute("DELETE FROM cards WHERE nid=?", (note_id,))
-            connection.execute("DELETE FROM notes WHERE id=?", (note_id,))
-        note_ids = note_ids[: len(note_type.notes)]
-
-    for index, note_id in enumerate(note_ids):
-        values = note_type.notes[index]
-        connection.execute(
-            "UPDATE notes SET flds=?, mid=?, mod=?, usn=-1 WHERE id=?",
-            ("\x1f".join(values), model_id, mod, note_id),
-        )
-
-    for values in note_type.notes[len(note_ids) :]:
-        note_id = _alloc_note_id(connection)
-        guid = uuid4().hex[:10]
-        sfld = values[0] if values else ""
-        connection.execute(
-            "INSERT INTO notes (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data) VALUES (?, ?, ?, ?, -1, '', ?, ?, ?, 0, '')",
-            (note_id, guid, model_id, mod, "\x1f".join(values), sfld, _note_checksum(sfld)),
-        )
-        note_ids.append(note_id)
-        for ord_idx in range(len(note_type.templates)):
-            card_id = _alloc_card_id(connection)
-            card_type, queue, ivl, factor, reps, lapses, left, flags, data = _card_defaults(connection, note_type.source_id, ord_idx)
-            due = int(connection.execute("SELECT COALESCE(MAX(due), 0) + 1 FROM cards WHERE did=?", (deck_id,)).fetchone()[0])
-            connection.execute(
-                """
-                INSERT INTO cards (id, nid, did, ord, mod, usn, type, queue, due, ivl, factor, reps, lapses, left, odue, odid, flags, data)
-                VALUES (?, ?, ?, ?, ?, -1, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-                """,
-                (card_id, note_id, deck_id, ord_idx, mod, card_type, queue, due, ivl, factor, reps, lapses, left, flags, data),
-            )
-
-    package.note_ids[key] = note_ids
-
-
-def _sync_note_rows_normalized(connection: sqlite3.Connection, package: DeckPackage, note_type: NoteType, type_id: int) -> None:
+def _sync_note_rows(connection: sqlite3.Connection, package: DeckPackage, note_type: NoteType, type_id: int) -> None:
     key = str(type_id)
     note_ids = list(package.note_ids.get(key, []))
     mod = int(datetime.now().timestamp())
     deck_id = _default_deck_id(connection)
 
     if len(note_ids) > len(note_type.notes):
-        for note_id in note_ids[len(note_type.notes) :]:
-            connection.execute("DELETE FROM cards WHERE nid=?", (note_id,))
-            connection.execute("DELETE FROM notes WHERE id=?", (note_id,))
-        note_ids = note_ids[: len(note_type.notes)]
+        raise ValueError("노트와 식별자의 개수가 맞지 않아 저장을 중단했습니다.")
 
-    for index, note_id in enumerate(note_ids):
-        values = note_type.notes[index]
-        connection.execute(
-            "UPDATE notes SET flds=?, mid=?, mod=?, usn=-1 WHERE id=?",
-            ("\x1f".join(values), type_id, mod, note_id),
-        )
+    # APKG re-import uses notes.mod to decide which local edits to replace.
+    # A design/media-only save must leave the original revision of each note intact.
+    connection.executemany(
+        "UPDATE notes SET flds=?1, mid=?2, mod=?3, usn=-1 WHERE id=?4 AND (flds<>?1 OR mid<>?2)",
+        (("\x1f".join(values), type_id, mod, note_id) for note_id, values in zip(note_ids, note_type.notes)),
+    )
 
     for values in note_type.notes[len(note_ids) :]:
         note_id = _alloc_note_id(connection)
@@ -967,7 +941,7 @@ def _write_legacy_changes(connection: sqlite3.Connection, package: DeckPackage) 
     for note_type in package.note_types:
         model = models.get(note_type.id)
         if model is None:
-            continue
+            raise ValueError(f"저장할 노트 유형의 원본을 찾을 수 없습니다: {note_type.name}")
         original_fields = model.get("flds", [])
         fields_by_name = {item.get("name"): item for item in original_fields if isinstance(item, dict)}
         model["flds"] = []
@@ -998,7 +972,7 @@ def _write_legacy_changes(connection: sqlite3.Connection, package: DeckPackage) 
             ]
             model["req"] = _template_requirements(note_type)
         model["css"] = note_type.css
-        _sync_note_rows_legacy(connection, package, note_type, int(note_type.id))
+        _sync_note_rows(connection, package, note_type, int(note_type.id))
         if stored_template_count != len(note_type.templates):
             _sync_template_cards(connection, package.note_ids.get(note_type.id, []), len(note_type.templates), note_type.source_id)
     _purge_removed_note_types_legacy(connection, package, models)
@@ -1013,7 +987,7 @@ def _write_normalized_changes(connection: sqlite3.Connection, package: DeckPacka
         new_id = max(int(connection.execute("SELECT COALESCE(MAX(id), 0) FROM notetypes").fetchone()[0]) + 1, int(datetime.now().timestamp() * 1000))
         source_row = connection.execute("SELECT mtime_secs, usn, config FROM notetypes WHERE id=?", (source_id,)).fetchone()
         if source_row is None:
-            continue
+            raise ValueError(f"복제할 노트 유형의 원본을 찾을 수 없습니다: {note_type.name}")
         config = _replace_protobuf_text(source_row[2], 3, note_type.css)
         connection.execute("INSERT INTO notetypes (id, name, mtime_secs, usn, config) VALUES (?, ?, strftime('%s','now'), -1, ?)", (new_id, note_type.name, config))
         source_fields = connection.execute("SELECT ord, config FROM fields WHERE ntid=? ORDER BY ord", (source_id,)).fetchall()
@@ -1030,15 +1004,32 @@ def _write_normalized_changes(connection: sqlite3.Connection, package: DeckPacka
         package.note_ids[note_type.id] = package.note_ids.pop(previous_id, [])
     for note_type in package.note_types:
         if not note_type.id.isdigit():
-            continue
+            raise ValueError(f"저장할 노트 유형의 원본을 찾을 수 없습니다: {note_type.name}")
         type_id = int(note_type.id)
+        original = connection.execute("SELECT name, config FROM notetypes WHERE id=?", (type_id,)).fetchone()
+        if original is None:
+            raise ValueError(f"저장할 노트 유형을 찾을 수 없습니다: {note_type.name}")
         existing = connection.execute("SELECT ord, name, config FROM fields WHERE ntid=? ORDER BY ord", (type_id,)).fetchall()
+        templates = connection.execute("SELECT name, config FROM templates WHERE ntid=? ORDER BY ord", (type_id,)).fetchall()
+        if (
+            original[0] == note_type.name
+            and _decode_protobuf_text(_protobuf_parts(original[1]), 3) == note_type.css
+            and [name for _, name, _ in existing] == [item.name for item in note_type.fields]
+            and len(templates) == len(note_type.templates)
+            and all(
+                name == item.name and _decode_protobuf_text(parts, 1) == item.front and _decode_protobuf_text(parts, 2) == item.back
+                for (name, config), item in zip(templates, note_type.templates)
+                for parts in [_protobuf_parts(config)]
+            )
+        ):
+            _sync_note_rows(connection, package, note_type, type_id)
+            continue
         existing_by_name = {name: config for _ord, name, config in existing}
         connection.execute("DELETE FROM fields WHERE ntid=?", (type_id,))
         for index, field in enumerate(note_type.fields):
             config = existing_by_name.get(field.name, b"")
             connection.execute("INSERT INTO fields (ntid, ord, name, config) VALUES (?, ?, ?, ?)", (type_id, index, field.name, config))
-        stored_template_count = connection.execute("SELECT COUNT(*) FROM templates WHERE ntid=?", (type_id,)).fetchone()[0]
+        stored_template_count = len(templates)
         for index, template in enumerate(note_type.templates):
             row = connection.execute("SELECT config FROM templates WHERE ntid=? AND ord=?", (type_id, index)).fetchone()
             config = _replace_protobuf_text(_replace_protobuf_text(row[0] if row else b"", 1, template.front), 2, template.back)
@@ -1051,19 +1042,46 @@ def _write_normalized_changes(connection: sqlite3.Connection, package: DeckPacka
                 )
         if stored_template_count > len(note_type.templates):
             connection.execute("DELETE FROM templates WHERE ntid=? AND ord>=?", (type_id, len(note_type.templates)))
-        row = connection.execute("SELECT config FROM notetypes WHERE id=?", (type_id,)).fetchone()
-        if row:
-            connection.execute("UPDATE notetypes SET name=?, config=?, mtime_secs=strftime('%s','now'), usn=-1 WHERE id=?", (note_type.name, _replace_protobuf_text(row[0], 3, note_type.css), type_id))
-        _sync_note_rows_normalized(connection, package, note_type, type_id)
+        connection.execute("UPDATE notetypes SET name=?, config=?, mtime_secs=strftime('%s','now'), usn=-1 WHERE id=?", (note_type.name, _replace_protobuf_text(original[1], 3, note_type.css), type_id))
+        _sync_note_rows(connection, package, note_type, type_id)
         if stored_template_count != len(note_type.templates):
             _sync_template_cards(connection, package.note_ids.get(note_type.id, []), len(note_type.templates), note_type.source_id)
     _purge_removed_note_types_normalized(connection, package)
 
 
-def save_apkg(package: DeckPackage, destination: str | Path | None = None, *, backup: bool = True) -> tuple[Path, Path | None]:
-    """Persist edits into the real Anki collection and repack the APKG."""
-    target = Path(destination) if destination else package.source
-    backup_path = _backup_source(package.source) if backup else None
+def _check_source_revision(package: DeckPackage) -> None:
+    if package.source_revision is not None and _file_revision(package.source) != package.source_revision:
+        raise ValueError("작업 중 원본 APKG가 외부에서 변경되었습니다. 덮어쓰지 않고 저장을 중단했습니다.")
+
+
+def _verify_snapshot(expected: DeckPackage, saved: DeckPackage) -> None:
+    by_id = {item.id: item for item in saved.note_types}
+    if set(by_id) != {item.id for item in expected.note_types}:
+        raise ValueError("저장 결과의 노트 유형이 작업본과 다릅니다.")
+    # The reader orders rows by ID. The working copy instead appends moved rows.
+    for item in expected.note_types:
+        ids = expected.note_ids.get(item.id, [])
+        rows = dict(zip(ids, item.notes))
+        actual_ids = saved.note_ids.get(item.id, [])
+        if len(rows) != len(item.notes) or len(actual_ids) != len(rows) or any(
+            rows.get(nid) != values for nid, values in zip(actual_ids, by_id[item.id].notes)
+        ):
+            raise ValueError(f"저장 결과의 노트 ID 또는 내용이 작업본과 다릅니다: {item.name}")
+    if set(saved.note_ids) - set(by_id):
+        raise ValueError("유형을 찾을 수 없는 노트가 있어 저장을 중단했습니다.")
+    saved.note_types = [by_id[item.id] for item in expected.note_types]
+
+
+def write_apkg_snapshot(package: DeckPackage, target: Path, *, backup: bool = False) -> tuple[DeckPackage, Path | None]:
+    """Write and verify a complete snapshot without consuming the active workspace."""
+    _check_source_revision(package)
+    _check_media_keys(package.media.keys() | package.pending_media.keys() | package.removed_media)
+    # Only IDs and pending removals are changed by the database writers. Staged
+    # media paths belong to the original session even when a snapshot fails.
+    package = replace(
+        package, note_types=[replace(item) for item in package.note_types],
+        note_ids=package.note_ids.copy(), removed_note_type_ids=package.removed_note_type_ids.copy(),
+    )
     database_path: Path | None = None
     temp_output: Path | None = None
     try:
@@ -1086,7 +1104,8 @@ def save_apkg(package: DeckPackage, destination: str | Path | None = None, *, ba
                 updated_database = database_path.read_bytes()
                 if package.database_name.endswith(".anki21b"):
                     updated_database = _compress_anki21b(updated_database)
-                temp_output = target.with_suffix(target.suffix + ".tmp")
+                with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".anki-helper-", suffix=".apkg", delete=False) as output_file:
+                    temp_output = Path(output_file.name)
                 original_media_index = source_archive.read("media") if "media" in package.archive_entries else b""
                 modern_media = package.database_name.endswith(".anki21b")
                 media_changed = bool(package.pending_media or package.removed_media) or (
@@ -1101,6 +1120,10 @@ def save_apkg(package: DeckPackage, destination: str | Path | None = None, *, ba
                 preserve_modern_index = modern_index_is_protobuf and not media_changed
                 rebuilt_media: list[tuple[str, str, bytes]] = []
                 if modern_media and not preserve_modern_index:
+                    unindexed = {key for key in package.archive_entries if key.isdigit()} - package.media.keys() - package.removed_media
+                    if unindexed:
+                        raise ValueError("인덱스에 없는 미디어가 있어 파일 손실을 막기 위해 저장을 중단했습니다.")
+
                     def media_order(item: tuple[str, str]) -> tuple[int, int | str]:
                         stored_name = item[0]
                         return (0, int(stored_name)) if stored_name.isdigit() else (1, stored_name)
@@ -1144,17 +1167,33 @@ def save_apkg(package: DeckPackage, destination: str | Path | None = None, *, ba
                     database_path.unlink(missing_ok=True)
         if temp_output is None:
             raise ApkgReadError("APKG 저장 임시 파일을 만들지 못했습니다.")
+        saved = read_apkg(temp_output)
+        _verify_snapshot(package, saved)
+        _check_source_revision(package)
+        backup_path = _backup_source(package.source) if backup else None
+        _check_source_revision(package)
         temp_output.replace(target)
+        saved.source = target
+        saved.source_revision = _file_revision(target)
+        return saved, backup_path
     except Exception:
         if temp_output:
             temp_output.unlink(missing_ok=True)
         raise
+
+
+def save_apkg(package: DeckPackage, destination: str | Path | None = None, *, backup: bool = True) -> tuple[Path, Path | None]:
+    """Only an in-place commit takes ownership of staged files."""
+    target = Path(destination) if destination else package.source
+    saved, backup_path = write_apkg_snapshot(package, target, backup=backup)
     if target.resolve() == package.source.resolve():
-        package.source = target
-    for staged_path in package.pending_media.values():
-        staged_path.unlink(missing_ok=True)
-    package.pending_media.clear()
-    package.removed_media.clear()
+        staged_paths = list(package.pending_media.values())
+        saved.owns_temporary_source = package.owns_temporary_source
+        saved.display_name = package.display_name
+        for attr in dataclass_fields(DeckPackage):
+            setattr(package, attr.name, getattr(saved, attr.name))
+        for staged_path in staged_paths:
+            staged_path.unlink(missing_ok=True)
     return target, backup_path
 
 
@@ -1738,6 +1777,11 @@ def apply_ankidesign(package: DeckPackage, note_type: NoteType, design: AnkiDesi
     """Replace card code and add its media. Fields and note rows stay as they are."""
     if not design.templates:
         raise ValueError("디자인에 카드가 없습니다.")
+    if note_type.notes and len(design.templates) < len(note_type.templates):
+        raise ValueError(
+            "가져올 디자인의 카드 유형 수가 더 적습니다. 기존 카드와 학습 기록을 보호하기 위해 "
+            "적용하지 않았습니다. 카드 유형을 줄이려면 Anki에서 먼저 정리해 주세요."
+        )
     current_fields = {field.name for field in note_type.fields}
     clean_mapping: dict[str, str] = {}
     for source_name, target_name in mapping.items():
@@ -1866,7 +1910,7 @@ def _exportable_media_items(
 
 
 def _next_media_stored_name(package: DeckPackage) -> str:
-    numeric_names = [int(name) for name in package.media if name.isdigit()]
+    numeric_names = [int(name) for name in package.media.keys() | package.archive_entries if name.isdigit()]
     return str(max(numeric_names, default=-1) + 1)
 
 
@@ -2201,13 +2245,22 @@ def media_references_for(package: DeckPackage, name: str) -> list[dict[str, str]
 
 
 def export_project(package: DeckPackage, note_type: NoteType, destination: str | Path) -> Path:
-    """Create an editable, documented round-trip project archive."""
-    target = Path(destination)
+    """Use the same verified revision for the embedded APKG, TSV and design."""
+    _exportable_media_items(package)  # Reject unsafe filenames before writing.
+    selected = next(index for index, item in enumerate(package.note_types) if item.id == note_type.id)
+    with tempfile.TemporaryDirectory() as folder:
+        snapshot, _ = write_apkg_snapshot(package, Path(folder) / "original.apkg")
+        return _export_project_snapshot(snapshot, snapshot.note_types[selected], Path(destination), package.source.name)
+
+
+def _export_project_snapshot(package: DeckPackage, note_type: NoteType, target: Path, source_name: str) -> Path:
     media = _exportable_media_items(package)
+    if any(field.name in {"__note_id", "__note_type"} for field in note_type.fields):
+        raise ValueError("관리 열과 이름이 같은 필드가 있습니다. __note_id 또는 __note_type 필드명을 바꿔 주세요.")
     safe_model = re.sub(r'[\\/:*?"<>|]', "_", note_type.name)
     manifest = {
         "format": "anki-helper/project-v1",
-        "sourceApkg": package.source.name,
+        "sourceApkg": source_name,
         "noteTypeId": note_type.id,
         "noteType": note_type.name,
         "fields": [field.name for field in note_type.fields],
@@ -2243,29 +2296,44 @@ def import_project(package: DeckPackage, source: str | Path) -> NoteType:
     with zipfile.ZipFile(source) as archive:
         try:
             manifest = json.loads(archive.read("manifest.json").decode("utf-8-sig"))
-            rows = list(csv.DictReader(io.StringIO(archive.read("notes.tsv").decode("utf-8-sig")), delimiter="\t"))
-        except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            reader = csv.DictReader(io.StringIO(archive.read("notes.tsv").decode("utf-8-sig")), delimiter="\t", strict=True)
+            headers = reader.fieldnames or []
+            rows = list(reader)
+        except (KeyError, UnicodeDecodeError, json.JSONDecodeError, csv.Error) as exc:
             raise ValueError("Anki Helper 편집 프로젝트 형식이 아닙니다.") from exc
+        if not isinstance(manifest, dict) or manifest.get("format") != "anki-helper/project-v1":
+            raise ValueError("Anki Helper 편집 프로젝트 형식이 아닙니다.")
         note_type = next((item for item in package.note_types if item.id == str(manifest.get("noteTypeId"))), None)
         if note_type is None:
             raise ValueError("이 프로젝트와 연결된 노트 유형을 현재 APKG에서 찾지 못했습니다.")
         fields = [field.name for field in note_type.fields]
+        required = ["__note_id", "__note_type", *fields]
+        if len(set(headers)) != len(headers) or sorted(headers) != sorted(required):
+            raise ValueError("notes.tsv의 열 이름이 APKG의 필드와 다릅니다. 누락되거나 중복된 열을 확인해 주세요.")
         by_id = {str(note_id): index for index, note_id in enumerate(package.note_ids.get(note_type.id, []))}
+        updates: dict[int, list[str]] = {}
         for row in rows:
             index = by_id.get(str(row.get("__note_id", "")))
-            if index is not None:
-                note_type.notes[index] = [row.get(name, "") for name in fields]
+            if index is None or index in updates or None in row or None in row.values():
+                raise ValueError("notes.tsv에서 노트 ID가 일치하지 않거나 열 개수가 잘못된 행이 있습니다.")
+            updates[index] = [row[name] for name in fields]
         safe_model = re.sub(r'[\\/:*?"<>|]', "_", note_type.name)
         css_path = f"models/{safe_model}/style.css"
+        css = note_type.css
         if css_path in archive.namelist():
-            note_type.css = archive.read(css_path).decode("utf-8-sig")
-        for index, template in enumerate(note_type.templates, 1):
+            css = archive.read(css_path).decode("utf-8-sig")
+        templates = deepcopy(note_type.templates)
+        for index, template in enumerate(templates, 1):
             front = f"models/{safe_model}/card_{index}_front.html"
             back = f"models/{safe_model}/card_{index}_back.html"
             if front in archive.namelist():
                 template.front = archive.read(front).decode("utf-8-sig")
             if back in archive.namelist():
                 template.back = archive.read(back).decode("utf-8-sig")
+        for index, values in updates.items():
+            note_type.notes[index] = values
+        note_type.css = css
+        note_type.templates = templates
     return note_type
 
 

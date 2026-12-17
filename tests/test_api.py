@@ -216,6 +216,17 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(note_type_id, payload["note_type_id"])
             self.assertTrue(payload["workspace"]["requires_save_as"])
 
+    def test_opened_project_uses_the_project_file_name(self) -> None:
+        project_path = self.root / "단어장.zip"
+        export_project(self.package, self.package.note_types[0], project_path)
+
+        with TestClient(backend.app) as client:
+            opened = client.post("/api/packages/open", json={"path": str(project_path)})
+            self.assertEqual(200, opened.status_code, opened.text)
+            workspace = opened.json()
+            self.assertTrue(workspace["requires_save_as"])
+            self.assertEqual("단어장.apkg", workspace["source_name"])
+
     def test_xlsx_inspect_and_create_from_table(self) -> None:
         openpyxl = find_spec("openpyxl")
         self.assertIsNotNone(openpyxl, "openpyxl is required for XLSX import tests")
@@ -255,6 +266,7 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(200, created.status_code, created.text)
             workspace = created.json()
             self.assertTrue(workspace["requires_save_as"])
+            self.assertEqual("Imported deck.apkg", workspace["source_name"])
             self.assertEqual("Imported", workspace["note_types"][0]["name"])
             self.assertEqual([["hello", "world"]], workspace["note_types"][0]["notes"])
 

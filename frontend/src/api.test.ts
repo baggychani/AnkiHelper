@@ -71,6 +71,45 @@ describe('API client', () => {
     await expect(api.open('broken.apkg')).rejects.toThrow('APKG를 읽지 못했습니다.')
   })
 
+  it('requests a copy at the chosen path without saving over the active package', async () => {
+    const path = 'C:\\Decks\\복사본.apkg'
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ saved_to: path }) })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(api.copyPackage(path)).resolves.toEqual({ saved_to: path })
+    expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:8765/api/packages/copy', expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ path }),
+    }))
+  })
+
+  it('guards field deletion with the confirmed name even when fields are reordered', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) })
+    vi.stubGlobal('fetch', fetchMock)
+    await api.deleteField('nt-1', 1, 'Word & Meaning')
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/note-types/nt-1/fields/1?expected_name=Word%20%26%20Meaning',
+      expect.objectContaining({ method: 'DELETE' }),
+    )
+  })
+
+  it('sends the displayed filename along with renumberable media IDs', async () => {
+    configureApiToken('token')
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) })
+    vi.stubGlobal('fetch', fetchMock)
+    const name = 'a&b +.mp3'
+    const url = 'http://127.0.0.1:8765/api/media/1'
+    expect(api.mediaUrl('1', name)).toBe(url + '?expected_name=a%26b%20%2B.mp3&access_token=token')
+    await api.renameMedia('1', 'new.mp3', name)
+    await api.deleteMedia('1', true, name)
+    await api.deleteMediaFiles(['1', '3'], false, { 1: name, 3: 'image.jpg' })
+    expect(fetchMock).toHaveBeenCalledWith(url, expect.objectContaining({
+      method: 'PATCH', body: JSON.stringify({ name: 'new.mp3', expected_name: name }),
+    }))
+    expect(fetchMock).toHaveBeenCalledWith(url + '?force=true&expected_name=a%26b%20%2B.mp3', expect.objectContaining({ method: 'DELETE' }))
+    expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:8765/api/media/delete', expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ stored_names: ['1', '3'], force: false, expected_names: { 1: name, 3: 'image.jpg' } }),
+    }))
+  })
+
   it('uses a stable fallback when an error response is not JSON', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: false,

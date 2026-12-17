@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -28,7 +29,8 @@ SOURCE_MARKERS = (
     *sorted((FRONTEND / "src-tauri" / "src").glob("*.rs")),
     *sorted((ROOT / "src" / "anki_helper").glob("*.py")),
 )
-DEV_PORTS = (1420, 8765)
+BACKEND_PORT = 8765
+VITE_PORT = 1420
 
 
 def release_is_stale() -> bool:
@@ -38,21 +40,15 @@ def release_is_stale() -> bool:
     return any(path.is_file() and path.stat().st_mtime > built_at for path in SOURCE_MARKERS)
 
 
-def free_dev_ports() -> None:
-    """Stop leftover Vite/backend listeners so ``tauri dev`` can bind cleanly."""
-    if sys.platform != "win32":
-        return
-    ports = ",".join(str(port) for port in DEV_PORTS)
-    script = (
-        f"Get-NetTCPConnection -LocalPort {ports} -State Listen -ErrorAction SilentlyContinue "
-        "| ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }"
-    )
-    subprocess.run(
-        ["powershell", "-NoProfile", "-Command", script],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+def require_available_port(port: int) -> None:
+    """Leave existing sessions untouched, even when launching an older executable."""
+    try:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", port))
+    except OSError as exc:
+        raise SystemExit(
+            f"로컬 포트({port})를 사용할 수 없습니다. 이미 실행 중인 Anki Helper나 다른 프로그램을 확인하세요."
+        ) from exc
 
 
 def ensure_toolchain_path() -> None:
@@ -91,7 +87,7 @@ def launch_release(app_path: Path | None = None) -> None:
             "- 로컬 빌드: frontend에서 `npm run tauri build`\n"
             "- 설치 파일: https://github.com/baggychani/AnkiHelper/releases"
         )
-    free_dev_ports()
+    require_available_port(BACKEND_PORT)
     subprocess.Popen([str(target)], cwd=target.parent)
 
 
@@ -99,7 +95,8 @@ def launch_dev() -> None:
     ready, message = dev_toolchain_ready()
     if not ready:
         raise SystemExit(message)
-    free_dev_ports()
+    require_available_port(BACKEND_PORT)
+    require_available_port(VITE_PORT)
     subprocess.Popen(["npm", "run", "tauri", "dev"], cwd=FRONTEND, shell=True)
 
 
