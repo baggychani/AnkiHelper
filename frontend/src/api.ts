@@ -1,6 +1,16 @@
 export type Field = { name: string; order: number }
 export type Template = { name: string; front: string; back: string }
-export type NoteType = { id: string; name: string; fields: Field[]; templates: Template[]; css: string; notes: string[][] }
+export type NoteType = {
+  id: string
+  name: string
+  fields: Field[]
+  templates: Template[]
+  css: string
+  notes: string[][]
+  card_count?: number
+  is_cloze?: boolean
+  blank_card_count?: number
+}
 export type MediaKind = 'audio' | 'image' | 'video' | 'font' | 'other'
 export type MediaItem = { name: string; stored_name: string; size: number; type: MediaKind }
 export type MediaReference = { filename: string; location: string; source: 'field' | 'template' | 'css' | 'script'; card: string | null; side: 'front' | 'back' | null }
@@ -20,6 +30,30 @@ export type Workspace = {
   note_types: NoteType[]
   selected_note_type_id: string | null
   requires_save_as: boolean
+  recovery_path?: string | null
+}
+
+export type CardRemoval = {
+  code: 'card_removal'
+  token: string
+  cards: number
+  reviewed_cards: number
+  reviews: number
+  templates: string[]
+}
+
+export class CardRemovalError extends Error {
+  constructor(readonly detail: CardRemoval) {
+    super('카드와 복습 기록 삭제 여부를 확인해 주세요.')
+  }
+}
+
+function isCardRemoval(detail: unknown): detail is CardRemoval {
+  if (!detail || typeof detail !== 'object') return false
+  const value = detail as Partial<CardRemoval>
+  return value.code === 'card_removal' && typeof value.token === 'string' && !!value.token.trim()
+    && [value.cards, value.reviewed_cards, value.reviews].every((count) => typeof count === 'number' && Number.isSafeInteger(count) && count >= 0)
+    && Array.isArray(value.templates) && value.templates.every((name) => typeof name === 'string')
 }
 
 export type TablePreview = {
@@ -106,8 +140,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(init?.headers ?? {}) },
   })
   if (!response.ok) {
-    const detail = await response.json().catch(() => ({ detail: '요청을 처리하지 못했습니다.' }))
-    throw new Error(detail.detail ?? '요청을 처리하지 못했습니다.')
+    const body = await response.json().catch(() => null)
+    if (response.status === 409 && isCardRemoval(body?.detail)) throw new CardRemovalError(body.detail)
+    throw new Error(typeof body?.detail === 'string' ? body.detail : '요청을 처리하지 못했습니다.')
   }
   return response.json() as Promise<T>
 }
@@ -182,11 +217,12 @@ export const api = {
     request<Workspace>(`/api/note-types/${noteTypeId}/clone`, { method: 'POST', body: JSON.stringify({ name, move_cards: moveCards }) }),
   deleteNoteType: (noteTypeId: string) =>
     request<Workspace>(`/api/note-types/${noteTypeId}`, { method: 'DELETE' }),
-  moveNotes: (noteTypeId: string, destinationId: string, mapping?: Record<number, number>) =>
+  moveNotes: (noteTypeId: string, destinationId: string, mapping?: Record<number, number>, confirmationToken?: string) =>
     request<{ workspace: Workspace; moved: number }>(`/api/note-types/${noteTypeId}/move-notes`, {
       method: 'POST',
       body: JSON.stringify({
         destination_id: destinationId,
+        confirmation_token: confirmationToken,
         mapping: mapping
           ? Object.fromEntries(Object.entries(mapping).map(([source, destination]) => [String(source), destination]))
           : null,
@@ -221,10 +257,10 @@ export const api = {
   ankidesignPreview: (noteTypeId: string) => request<{ missing: string[]; media: string[] }>(`/api/note-types/${noteTypeId}/ankidesign/preview`),
   ankidesignExportUrl: (noteTypeId: string) => withAccessToken(`${base}/api/note-types/${noteTypeId}/ankidesign`),
   inspectAnkiDesign: (noteTypeId: string, path: string) => request<AnkiDesignInspection>(`/api/note-types/${noteTypeId}/ankidesign/inspect`, { method: 'POST', body: JSON.stringify({ path }) }),
-  applyAnkiDesign: (noteTypeId: string, path: string, fieldMapping: Record<string, string>, overwriteMedia: boolean) =>
+  applyAnkiDesign: (noteTypeId: string, path: string, fieldMapping: Record<string, string>, overwriteMedia: boolean, confirmationToken?: string) =>
     request<Workspace>(`/api/note-types/${noteTypeId}/ankidesign`, {
       method: 'POST',
-      body: JSON.stringify({ path, field_mapping: fieldMapping, overwrite_media: overwriteMedia }),
+      body: JSON.stringify({ path, field_mapping: fieldMapping, overwrite_media: overwriteMedia, confirmation_token: confirmationToken }),
     }),
   exportUrl: (kind: 'tsv' | 'design' | 'media' | 'project', noteTypeId: string, mediaType?: MediaKind, storedNames?: string[]) => {
     const params = new URLSearchParams()

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { api, configureApiToken } from './api'
+import { api, CardRemovalError, configureApiToken } from './api'
 
 
 afterEach(() => {
@@ -69,6 +69,21 @@ describe('API client', () => {
     }))
 
     await expect(api.open('broken.apkg')).rejects.toThrow('APKG를 읽지 못했습니다.')
+  })
+
+  it('only treats a valid card-removal conflict as a request for consent', async () => {
+    const detail = { code: 'card_removal', token: 'check', cards: 3, reviewed_cards: 2, reviews: 7, templates: ['Reverse'] }
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ detail }) })
+      .mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ detail: { ...detail, token: '' } }) })
+      .mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ detail: { ...detail, reviews: -1 } }) })
+      .mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({ detail }) })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(api.moveNotes('from', 'to')).rejects.toBeInstanceOf(CardRemovalError)
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await expect(api.moveNotes('from', 'to')).rejects.toThrow('요청을 처리하지 못했습니다.')
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(4)
   })
 
   it('requests a copy at the chosen path without saving over the active package', async () => {

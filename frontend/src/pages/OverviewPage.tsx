@@ -1,11 +1,20 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, ArrowRightLeft, BookOpen, Braces, ListChecks, Music2, Table2, Trash2 } from 'lucide-react'
+import { ArrowRight, ArrowRightLeft, BookOpen, Braces, Layers3, ListChecks, Music2, Table2, Trash2 } from 'lucide-react'
 import type { Field, NoteType, Workspace } from '../api'
 import { Card } from '../components/Card'
 import { Dialog } from '../components/Dialog'
 import { Modal } from '../components/Modal'
 
 type Page = 'overview' | 'data' | 'fields' | 'media' | 'design' | 'preview'
+
+function noteTypeCounts(item: NoteType) {
+  return [
+    `노트 ${item.notes.length.toLocaleString()}개`,
+    item.card_count != null && `카드 ${item.card_count.toLocaleString()}개`,
+    `필드 ${item.fields.length.toLocaleString()}개`,
+    item.is_cloze && '빈칸 채우기',
+  ].filter(Boolean).join(' · ')
+}
 
 function defaultFieldMapping(source: NoteType, destination: NoteType): Record<number, number> {
   const mapping: Record<number, number> = {}
@@ -26,7 +35,7 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
   onPage: (page: Page) => void
   onSelect: (id: string) => void
   onDeleteNoteType: (id: string) => Promise<boolean>
-  onMoveNotes: (fromId: string, toId: string, mapping: Record<number, number>) => Promise<void>
+  onMoveNotes: (fromId: string, toId: string, mapping: Record<number, number>) => Promise<boolean>
 }) {
   const [movingFrom, setMovingFrom] = useState<NoteType | null>(null)
   const [movingTo, setMovingTo] = useState<NoteType | null>(null)
@@ -62,11 +71,8 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
     setDiscardedFields([])
     setBusyMove(true)
     try {
-      await onMoveNotes(movingFrom.id, movingTo.id, mapping)
-      onSelect(movingTo.id)
-      closeMove()
-    } catch {
-      // The parent reports the failure. Keep the mapping available for correction.
+      // Only a completed move selects the destination in the returned workspace.
+      if (await onMoveNotes(movingFrom.id, movingTo.id, mapping)) closeMove()
     } finally {
       setBusyMove(false)
     }
@@ -114,17 +120,25 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
 
   return <div className="mx-auto max-w-[1420px] space-y-4 lg:space-y-5">
     <section className="rounded-[20px] bg-[#151d31] px-5 py-5 text-white lg:rounded-[26px] lg:px-8 lg:py-7"><div className="flex flex-wrap items-end justify-between gap-3"><div className="min-w-0"><div className="mb-2 flex items-center gap-2 truncate text-[11px] text-indigo-200 lg:mb-3"><BookOpen size={14} className="shrink-0" />{workspace.source_name}</div><h2 className="truncate text-xl font-semibold lg:text-2xl">{selected?.name}</h2></div><span className="rounded-full bg-white/10 px-3 py-1.5 text-xs text-slate-300">원본은 저장할 때 자동 백업됩니다</span></div></section>
-    <section className="grid grid-cols-1 gap-3 sm:grid-cols-3 lg:gap-4"><Stat label="카드" value={selected?.notes.length ?? 0} icon={BookOpen} linkLabel="카드 관리" onNavigate={() => onPage('data')} /><FieldSummary fields={selected?.fields ?? []} /><Stat label="미디어" value={workspace.media_count} icon={Music2} linkLabel="미디어 관리" onNavigate={() => onPage('media')} /></section>
+    <section className={`grid grid-cols-1 gap-3 lg:gap-4 ${selected?.card_count != null ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3'}`}>
+      <Stat label="노트" value={selected?.notes.length ?? 0} icon={BookOpen} linkLabel="노트 편집" onNavigate={() => onPage('data')} />
+      {selected?.card_count != null && <Stat label="저장 후 예상 카드" value={selected.card_count} icon={Layers3} linkLabel="카드 미리보기" onNavigate={() => onPage('preview')} />}
+      <FieldSummary fields={selected?.fields ?? []} />
+      <Stat label="미디어" value={workspace.media_count} icon={Music2} linkLabel="미디어 관리" onNavigate={() => onPage('media')} />
+    </section>
+    {!!selected?.blank_card_count && <p className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-950">
+      빈 카드가 {selected.blank_card_count.toLocaleString()}개 있습니다. 필드 내용이 바뀌어 카드가 비어도 자동으로 삭제되지 않으며 기존 학습 기록도 유지됩니다.
+    </p>}
     <section className="grid gap-4 lg:grid-cols-[1.2fr_.8fr] lg:gap-5">
       <Card title="노트 유형">
-        <p className="-mt-2 mb-4 text-sm text-slate-400">카드를 다른 노트 유형으로 옮기려면 이동 버튼을 누르세요. 카드가 0개인 유형은 제거할 수 있습니다.</p>
+        <p className="-mt-2 mb-4 text-sm text-slate-600">노트 하나에서 여러 카드가 만들어질 수 있습니다. 노트가 없는 유형만 제거할 수 있습니다.</p>
         <div className="space-y-2">{workspace.note_types.map((item, index) => (
           <div key={item.id} className={`flex items-center gap-2 rounded-xl px-3 py-2 ${item.id === selected?.id ? 'bg-indigo-50 ring-1 ring-indigo-200' : 'bg-slate-50'}`}>
             <button onClick={() => onSelect(item.id)} className="flex min-w-0 flex-1 items-center gap-3 rounded-lg px-1 py-1 text-left hover:bg-white/70">
               <span className="grid h-8 w-8 place-items-center rounded-lg bg-indigo-600 text-xs font-bold text-white">{index + 1}</span>
-              <span className="min-w-0"><b className="block truncate text-sm">{item.name}</b><small className="text-slate-400">{item.notes.length}개 카드 · {item.fields.length}개 필드</small></span>
+              <span className="min-w-0"><b className="block truncate text-sm">{item.name}</b><small className="text-slate-600">{noteTypeCounts(item)}</small></span>
             </button>
-            <button title="카드 이동" disabled={item.notes.length === 0 || workspace.note_types.length < 2} onClick={() => { setMovingFrom(item); setMovingTo(null) }} className="rounded-lg p-2 text-indigo-600 hover:bg-indigo-100 disabled:opacity-25"><ArrowRightLeft size={16} /></button>
+            <button title="노트 이동" disabled={item.notes.length === 0 || workspace.note_types.length < 2} onClick={() => { setMovingFrom(item); setMovingTo(null) }} className="rounded-lg p-2 text-indigo-600 hover:bg-indigo-100 disabled:opacity-25"><ArrowRightLeft size={16} /></button>
             <button title="노트 유형 제거" disabled={item.notes.length > 0 || workspace.note_types.length <= 1} onClick={() => setDeletingType(item)} className="rounded-lg p-2 text-rose-500 hover:bg-rose-50 disabled:opacity-25"><Trash2 size={16} /></button>
           </div>
         ))}</div>
@@ -133,15 +147,15 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
     </section>
 
     {movingFrom && !movingTo && (
-      <Dialog label="카드 이동" onDismiss={closeMove}>
+      <Dialog label="노트 이동" onDismiss={closeMove}>
         <div className="w-full max-w-md rounded-[22px] border border-white/70 bg-white p-6 shadow-2xl">
           <div className="mb-4 grid h-11 w-11 place-items-center rounded-xl bg-indigo-100 text-indigo-600"><ArrowRightLeft size={20} /></div>
-          <h3 className="text-lg font-semibold">‘{movingFrom.name}’ 카드를 어디로 옮길까요?</h3>
-          <p className="mt-2 text-sm leading-6 text-slate-500">{movingFrom.notes.length.toLocaleString()}개 카드가 이동합니다. 다음 단계에서 필드를 선으로 연결합니다.</p>
+          <h3 className="text-lg font-semibold">‘{movingFrom.name}’ 노트를 어디로 옮길까요?</h3>
+          <p className="mt-2 text-sm leading-6 text-slate-500">노트 {movingFrom.notes.length.toLocaleString()}개가 이동합니다. 다음 단계에서 필드를 선으로 연결합니다.</p>
           <div className="mt-5 max-h-72 space-y-2 overflow-y-auto">
             {otherTypes.map((item) => (
               <button key={item.id} disabled={busyMove} onClick={() => chooseDestination(item)} className="flex w-full items-center justify-between rounded-xl border border-slate-200 px-4 py-3 text-left hover:border-indigo-300 hover:bg-indigo-50 disabled:opacity-50">
-                <span><b className="block text-sm text-slate-700">{item.name}</b><small className="text-xs text-slate-400">현재 {item.notes.length.toLocaleString()}개 카드 · {item.fields.length}개 필드</small></span>
+                <span><b className="block text-sm text-slate-700">{item.name}</b><small className="text-xs text-slate-600">현재 {noteTypeCounts(item)}</small></span>
                 <ArrowRight className="text-slate-300" size={16} />
               </button>
             ))}
@@ -153,10 +167,13 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
 
     {movingFrom && movingTo && (
       <Dialog label="필드 연결" onDismiss={busyMove ? undefined : () => { setMovingTo(null); setMapping({}); setActiveSource(null) }}>
-        <div className="w-full max-w-3xl rounded-[22px] border border-white/70 bg-white p-6 shadow-2xl">
+        <fieldset disabled={busyMove} className="max-h-[calc(100vh-32px)] w-full min-w-0 max-w-3xl overflow-y-auto rounded-[22px] border border-white/70 bg-white p-6 shadow-2xl">
           <div className="mb-4 grid h-11 w-11 place-items-center rounded-xl bg-indigo-100 text-indigo-600"><ArrowRightLeft size={20} /></div>
           <h3 className="text-lg font-semibold">필드를 선으로 이으세요</h3>
           <p className="mt-2 text-sm leading-6 text-slate-500">왼쪽(출발: {movingFrom.name})을 누른 뒤 오른쪽(도착: {movingTo.name})을 누르면 연결됩니다. 같은 이름은 자동으로 이어 둡니다.</p>
+          <p className="mt-3 rounded-xl bg-slate-100 px-3 py-2 text-sm leading-6 text-slate-700">
+            유형 변경은 저장한 APKG에 적용됩니다. Anki에 이미 있는 노트는 다시 가져와도 원래 유형이 유지될 수 있습니다.
+          </p>
           <div ref={mapRef} className="relative mt-5 grid grid-cols-[1fr_72px_1fr] gap-3">
             <div className="space-y-2">
               {movingFrom.fields.map((field) => {
@@ -194,10 +211,10 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
               onClick={requestMove}
               className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
             >
-              {busyMove ? '이동 중…' : `${movingFrom.notes.length.toLocaleString()}개 카드 이동`}
+              {busyMove ? '이동 중…' : `노트 ${movingFrom.notes.length.toLocaleString()}개 이동`}
             </button>
           </div>
-        </div>
+        </fieldset>
       </Dialog>
     )}
 
@@ -219,7 +236,7 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
     {deletingType && (
       <Modal
         title={`‘${deletingType.name}’ 노트 유형을 제거할까요?`}
-        description="카드가 없는 빈 유형만 제거할 수 있습니다. 저장하면 APKG에서도 사라집니다."
+        description="노트가 없는 빈 유형만 제거할 수 있습니다. 저장하면 APKG에서도 사라집니다."
         tone="danger"
         confirmLabel="제거"
         onCancel={() => setDeletingType(null)}

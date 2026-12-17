@@ -33,8 +33,11 @@ from pydantic import BaseModel, StrictInt
 from starlette.background import BackgroundTask
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from .card_generation import cloze_card_ordinal, cloze_numbers
+from .card_sync import card_counts
 from .anki_package import (
     ApkgReadError,
+    CardRemovalRequired,
     DeckPackage,
     Field,
     NoteType,
@@ -341,7 +344,8 @@ class NoteTypeClone(BaseModel):
 
 class NoteTypeMoveNotes(BaseModel):
     destination_id: str
-    mapping: dict[str, int] | None = None
+    mapping: dict[str, StrictInt] | None = None
+    confirmation_token: str | None = None
 
 
 class SelectedNoteType(BaseModel):
@@ -389,6 +393,7 @@ class AnkiDesignApplyRequest(BaseModel):
     path: str
     field_mapping: dict[str, str] = {}
     overwrite_media: bool = False
+    confirmation_token: str | None = None
 
 
 class TableInspectRequest(BaseModel):
@@ -417,8 +422,12 @@ class NoteTypeSourceRequest(BaseModel):
     path: str
 
 
-def _note_type_data(note_type: NoteType) -> dict:
+def _note_type_data(note_type: NoteType, package: DeckPackage) -> dict:
+    total, blank = card_counts(package, note_type)
     return {
+        "is_cloze": note_type.is_cloze,
+        "card_count": total,
+        "blank_card_count": blank,
         "id": note_type.id,
         "name": note_type.name,
         "fields": [asdict(field) for field in note_type.fields],
@@ -428,7 +437,7 @@ def _note_type_data(note_type: NoteType) -> dict:
     }
 
 
-def _workspace_data(state: BackendState | None = None) -> dict | None:
+def _workspace_data(state: BackendState | None = None, *, recovery_path: Path | None = None) -> dict | None:
     state = state or _backend_state()
     package = state.package
     if package is None:
@@ -437,7 +446,8 @@ def _workspace_data(state: BackendState | None = None) -> dict | None:
         "source": str(package.source),
         "source_name": package.display_name or package.source.name,
         "media_count": len(package.media),
-        "note_types": [_note_type_data(note_type) for note_type in package.note_types],
+        "note_types": [_note_type_data(note_type, package) for note_type in package.note_types],
+        "recovery_path": str(recovery_path) if recovery_path else None,
         "selected_note_type_id": state.selected_note_type_id,
         "requires_save_as": state.requires_save_as,
     }
@@ -1015,7 +1025,9 @@ def save_package(payload: SavePackageRequest) -> dict:
         saved_package, backup = write_apkg_snapshot(package, destination, backup=not state.requires_save_as)
         state.package = saved_package
         state.requires_save_as = False
-    except (OSError, sqlite3.DatabaseError, zipfile.BadZipFile, ApkgReadError, ValueError) as exc:
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (OSError, sqlite3.DatabaseError, zipfile.BadZipFile, ApkgReadError) as exc:
         raise HTTPException(status_code=500, detail=f"APKG 저장에 실패했습니다: {exc}") from exc
     _cleanup_ephemeral_package(package)
     _rotate_preview_token(state)
@@ -1388,15 +1400,23 @@ def move_notes(note_type_id: str, payload: NoteTypeMoveNotes) -> dict:
     mapping = None
     if payload.mapping is not None:
         try:
-            mapping = {int(source_order): int(destination_order) for source_order, destination_order in payload.mapping.items()}
+            if any(not re.fullmatch(r"0|[1-9][0-9]*", key) for key in payload.mapping):
+                raise ValueError("잘못된 필드 번호입니다.")
+            mapping = {int(key): value for key, value in payload.mapping.items()}
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail="필드 대응 정보가 올바르지 않습니다.") from exc
+    previous = package.recovery_path
     try:
-        moved = move_notes_between_types(package, source, destination, mapping)
-    except ValueError as exc:
+        moved = move_notes_between_types(
+            package, source, destination, mapping, confirmation_token=payload.confirmation_token,
+        )
+    except CardRemovalRequired as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
+    except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     state.selected_note_type_id = destination.id
-    return {"workspace": _workspace_data(state), "moved": moved}
+    recovery = package.recovery_path if package.recovery_path != previous else None
+    return {"workspace": _workspace_data(state, recovery_path=recovery), "moved": moved}
 
 
 @app.get("/api/note-types/{note_type_id}/preview")
@@ -1414,9 +1434,10 @@ def preview_card(
     resolved_index = note_index % len(note_type.notes) if note_type.notes else 0
     values = note_type.notes[resolved_index] if note_type.notes else [""] * len(note_type.fields)
     template = note_type.templates[template_index]
-    ordinals = cloze_ordinals(template, note_type.fields, values)
+    ordinals = cloze_numbers(values) if note_type.is_cloze else cloze_ordinals(template, note_type.fields, values)
     active_ordinal = cloze_ordinal if cloze_ordinal in ordinals else (ordinals[0] if ordinals else 1)
-    special_values = _special_field_values(note_type, template, resolved_index)
+    card_ordinal = cloze_card_ordinal(active_ordinal) if note_type.is_cloze else template_index
+    special_values = _special_field_values(note_type, template, resolved_index, card_ordinal)
     render = partial(
         render_template,
         fields=note_type.fields,
@@ -1445,27 +1466,35 @@ def preview_card(
     }
 
 
-def _special_field_values(note_type: NoteType, template: Template, note_index: int) -> dict[str, str]:
-    """Fill Anki's special template fields for the previewed card.
-
-    Anki resolves these from the collection rather than from a note type, so
-    the deck name and tags come from the package.  The flag is always unset
-    because the Helper never assigns review flags.
-    """
+def _special_field_values(note_type: NoteType, template: Template, note_index: int, ordinal: int = 0) -> dict[str, str]:
+    """Use the previewed card's deck and flag, including after moving its note."""
     package = _backend_state().package
     deck = (package.deck_name if package else None) or "기본"
     tags = ""
+    flag = 0
     if package:
         stored = package.note_tags.get(note_type.id, [])
         if note_index < len(stored):
             tags = stored[note_index]
+        ids = package.note_ids.get(note_type.id, [])
+        nid = ids[note_index] if note_index < len(ids) else None
+        siblings = package.card_index.by_note.get(nid, []) if nid is not None else []
+        card = next((c for c in siblings if c.ordinal == ordinal), None)
+        if card:
+            flag = card.flags & 7
+            deck = package.card_index.decks.get(card.did, deck)
+        else:
+            home = min(siblings, key=lambda c: c.ordinal).home if siblings else note_type.copy_decks.get(note_index)
+            if not note_type.is_cloze and note_type.deck_overrides.get(ordinal) in package.card_index.decks:
+                home = note_type.deck_overrides[ordinal]
+            deck = package.card_index.decks.get(home, deck)
     return {
         "Type": note_type.name,
         "Card": template.name,
         "Deck": deck,
         "Subdeck": deck.split("::")[-1],
         "Tags": html.escape(tags),
-        "CardFlag": "flag0",
+        "CardFlag": f"flag{flag}",
     }
 
 
@@ -1533,12 +1562,19 @@ def import_ankidesign(note_type_id: str, payload: AnkiDesignApplyRequest) -> dic
     note_type = _get_note_type(note_type_id, state)
     if package is None:
         raise HTTPException(status_code=404, detail="패키지를 찾지 못했습니다.")
+    previous = package.recovery_path
     try:
         design = read_ankidesign(payload.path)
-        apply_ankidesign(package, note_type, design, payload.field_mapping, overwrite_media=payload.overwrite_media)
+        apply_ankidesign(
+            package, note_type, design, payload.field_mapping,
+            overwrite_media=payload.overwrite_media, confirmation_token=payload.confirmation_token,
+        )
+    except CardRemovalRequired as exc:
+        raise HTTPException(status_code=409, detail=exc.detail) from exc
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return _workspace_data(state) or {}
+    recovery = package.recovery_path if package.recovery_path != previous else None
+    return _workspace_data(state, recovery_path=recovery) or {}
 
 
 @app.get("/api/note-types/{note_type_id}/export/{kind}")

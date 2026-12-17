@@ -32,6 +32,17 @@ jobs:
           PYTHONPATH: src
         run: python -m unittest discover -s tests -v
 
+      - name: Verify legacy and modern APKG with the official Anki core
+        shell: pwsh
+        run: |
+          $core = Join-Path $env:RUNNER_TEMP "anki-core"
+          python -m pip install --only-binary=:all: --target $core anki==26.11
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PYTHONPATH = "$core;src"
+          python -c "import anki.collection"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p "test_*roundtrip.py" -v
+
   frontend:
     runs-on: windows-2022
     steps:

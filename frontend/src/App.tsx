@@ -10,8 +10,10 @@ import {
   FileSpreadsheet, Layers3, ListChecks, LoaderCircle, Music2, PanelLeft,
   Play, Plus, Save, Table2,
 } from 'lucide-react'
-import { api, type MediaKind, type TablePreview, type Workspace } from './api'
+import { api, CardRemovalError, type MediaKind, type TablePreview, type Workspace } from './api'
+import { CardRemovalDialog, RecoveryPathDialog, type CardRemovalPrompt } from './components/CardRemovalDialogs'
 import { DesignExportMissingDialog, DesignMediaConflictDialog } from './components/DesignFileDialogs'
+import { Dialog } from './components/Dialog'
 import { FieldLinkDialog } from './components/FieldLinkDialog'
 import { ExitConfirmModal, Modal, UnsavedWorkModal, UpdateAvailableModal, type AvailableUpdate } from './components/Modal'
 import { SideAction } from './components/SideAction'
@@ -70,6 +72,9 @@ function App() {
   const [newWorkMenuOpen, setNewWorkMenuOpen] = useState(false)
   const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdate | null>(null)
   const [designExportMissing, setDesignExportMissing] = useState<string[] | null>(null)
+  const [importingDesign, setImportingDesign] = useState(false)
+  const [cardRemoval, setCardRemoval] = useState<CardRemovalPrompt | null>(null)
+  const [recoveryPath, setRecoveryPath] = useState<string | null>(null)
   const [designImport, setDesignImport] = useState<{ path: string; fields: string[]; conflicts: string[]; step: 'map' | 'conflict'; mapping: Record<string, string> } | null>(null)
   const allowCloseRef = useRef(false)
   const newWorkMenuRef = useRef<HTMLDivElement | null>(null)
@@ -392,37 +397,77 @@ function App() {
     ))
   }
 
-  const applyImportedDesign = async (path: string, mapping: Record<string, string>, overwrite: boolean) => {
-    if (!selected) return
-    const noteTypeId = selected.id
-    setDesignImport(null)
-    try {
-      const next = await api.applyAnkiDesign(noteTypeId, path, mapping, overwrite)
-      hydrate(next)
-      setDirty(true)
-      clearTypeDrafts(noteTypeId)
-      const count = next.note_types.find((item) => item.id === noteTypeId)?.templates.length ?? 1
-      setTemplateIndex((current) => current < count ? current : 0)
-      notify('디자인을 가져왔습니다.')
-    } catch (caught) { setError(caught instanceof Error ? caught.message : '디자인을 가져오지 못했습니다.') }
+  // Keep the exact operation and its inputs locked while the user decides.
+  // A changed removal plan always requires a new, explicit confirmation.
+  async function applyCardChange(
+    action: CardRemovalPrompt['action'],
+    request: (token?: string) => Promise<{ workspace: Workspace; moved?: number }>,
+  ) {
+    let token: string | undefined
+    for (;;) {
+      try {
+        const { workspace: next, moved } = await request(token)
+        hydrate(next)
+        setDirty(true)
+        if (token && next.recovery_path) setRecoveryPath(next.recovery_path)
+        else notify(moved === undefined ? '디자인을 가져왔습니다.' : `노트 ${moved.toLocaleString()}개를 옮겼습니다.`)
+        return next
+      } catch (caught) {
+        if (!(caught instanceof CardRemovalError)) {
+          setError(caught instanceof Error ? caught.message : action === 'move' ? '노트를 옮기지 못했습니다.' : '디자인을 가져오지 못했습니다.')
+          return null
+        }
+        const approved = await new Promise<boolean>((decide) => setCardRemoval({ action, detail: caught.detail, decide }))
+        setCardRemoval(null)
+        if (!approved) return null
+        token = caught.detail.token
+      }
+    }
   }
 
-  const importAnkiDesign = async () => {
-    if (!selected || !workspace) return
-    if (designDraftsArePending(designDrafts, workspace) && !(await flushDesignDrafts())) return
-    const picked = await open({ multiple: false, filters: [{ name: 'Anki Helper 디자인', extensions: ['ankidesign'] }] })
-    if (typeof picked !== 'string') return
+  const moveNotes = (fromId: string, toId: string, mapping: Record<number, number>) => runFileAction(async () => {
+    if (!(await flushEdits())) return false
+    return Boolean(await applyCardChange('move', (token) => api.moveNotes(fromId, toId, mapping, token)))
+  })
+
+  const runDesignImport = (action: () => Promise<boolean>) => runFileAction(async () => {
+    setImportingDesign(true)
+    try { return await action() }
+    finally { setImportingDesign(false) }
+  })
+
+  const applyImportedDesign = async (path: string, mapping: Record<string, string>, overwrite: boolean) => {
+    if (!selected) return false
+    const noteTypeId = selected.id
+    const next = await applyCardChange('design', async (token) => ({
+      workspace: await api.applyAnkiDesign(noteTypeId, path, mapping, overwrite, token),
+    }))
+    if (!next) return false
+    setDesignImport(null)
+    clearTypeDrafts(noteTypeId)
+    const count = next.note_types.find((item) => item.id === noteTypeId)?.templates.length ?? 1
+    setTemplateIndex((current) => current < count ? current : 0)
+    return true
+  }
+
+  const importAnkiDesign = () => runDesignImport(async () => {
+    if (!selected || !workspace) return false
     try {
+      const picked = await open({ multiple: false, filters: [{ name: 'Anki Helper 디자인', extensions: ['ankidesign'] }] })
+      if (typeof picked !== 'string' || !(await flushEdits())) return false
       const inspected = await api.inspectAnkiDesign(selected.id, picked)
       const mapping = Object.fromEntries(inspected.fields.filter((name) => inspected.current_fields.includes(name)).map((name) => [name, name]))
       const needsMap = inspected.fields.some((name) => !inspected.current_fields.includes(name))
       if (!needsMap && inspected.conflicts.length === 0) {
-        await applyImportedDesign(picked, mapping, false)
-        return
+        return applyImportedDesign(picked, mapping, false)
       }
       setDesignImport({ path: picked, fields: inspected.fields, conflicts: inspected.conflicts, step: needsMap ? 'map' : 'conflict', mapping })
-    } catch (caught) { setError(caught instanceof Error ? caught.message : '디자인 파일을 읽지 못했습니다.') }
-  }
+      return true
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '디자인 파일을 읽지 못했습니다.')
+      return false
+    }
+  })
 
   const mutate = async (operation: () => Promise<Workspace>, success?: string) => {
     if (busy || fileAction.current) return false
@@ -490,12 +535,12 @@ function App() {
   }, [])
 
   const requestWork = useCallback((work: PendingWork) => {
-    if (busy || fileAction.current || tableImport || pendingWork || exitPrompt) return
+    if (busy || fileAction.current || tableImport || designImport || recoveryPath || pendingWork || exitPrompt) return
     if (unsavedWork || cellEdits.hasChanges()) { setPendingWork(work); return }
     if (work.kind === 'open-path' && work.path) void openPackagePath(work.path)
     else if (work.kind === 'open-picker') void choosePackageNow()
     else void beginTableImport(work.path)
-  }, [beginTableImport, busy, cellEdits, choosePackageNow, exitPrompt, openPackagePath, pendingWork, tableImport, unsavedWork])
+  }, [beginTableImport, busy, cellEdits, choosePackageNow, designImport, exitPrompt, openPackagePath, pendingWork, recoveryPath, tableImport, unsavedWork])
 
   const choosePackage = useCallback(() => requestWork({ kind: 'open-picker' }), [requestWork])
   const requestTableImport = useCallback(() => requestWork({ kind: 'table-picker' }), [requestWork])
@@ -595,18 +640,23 @@ function App() {
           </div>
           <div className="flex shrink-0 items-center gap-2">{workspace && <><button onClick={() => void saveAll()} disabled={busy || !canSave} className={`inline-flex h-9 items-center gap-2 rounded-xl px-3 text-xs font-semibold transition lg:h-10 lg:px-4 ${canSave ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-500/20' : 'border border-slate-200 bg-white text-slate-400'}`}>{busy ? <LoaderCircle className="animate-spin" size={16} /> : <Save size={16} />}{canSave ? '저장' : '저장됨'}<span className="hidden text-[10px] opacity-65 lg:inline">Ctrl+S</span></button><div ref={newWorkMenuRef} className="relative"><button onClick={() => setNewWorkMenuOpen((open) => !open)} disabled={busy} className="inline-flex h-9 items-center gap-2 rounded-xl bg-[#11182a] px-3 text-xs font-semibold text-white transition hover:bg-[#202b45] lg:h-10 lg:px-4"><Plus size={16} /><span>새 작업</span><ChevronDown size={14} className={`transition ${newWorkMenuOpen ? 'rotate-180' : ''}`} /></button>{newWorkMenuOpen && <div className="absolute right-0 top-[calc(100%+8px)] z-[75] w-64 overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl"><button onClick={() => { setNewWorkMenuOpen(false); requestTableImport() }} className="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition hover:bg-indigo-50"><span className="grid h-9 w-9 place-items-center rounded-lg bg-indigo-100 text-indigo-600"><FileSpreadsheet size={17} /></span><span><b className="block text-sm text-slate-800">표 데이터에서 새 덱 만들기</b><small className="block pt-0.5 text-xs text-slate-500">Excel · CSV · TSV · TXT</small></span></button><button onClick={() => { setNewWorkMenuOpen(false); choosePackage() }} className="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition hover:bg-slate-50"><span className="grid h-9 w-9 place-items-center rounded-lg bg-slate-100 text-slate-600"><FolderOpen size={17} /></span><span><b className="block text-sm text-slate-800">기존 파일 불러오기</b><small className="block pt-0.5 text-xs text-slate-500">APKG · 편집 프로젝트</small></span></button></div>}</div></>}</div>
         </header>
-        <div className={`min-h-0 flex-1 px-3 ${page === 'preview' ? 'pb-0' : 'pb-4'} ${!workspace || page === 'design' || page === 'media' || page === 'preview' ? 'overflow-hidden' : 'overflow-y-auto'}`}>{!workspace ? <Welcome onOpen={choosePackage} busy={busy} dragActive={dragActive} /> : page === 'overview' ? <OverviewPage workspace={workspace} selected={selected} onPage={setPage} onSelect={(id) => { void selectNoteType(id) }} onDeleteNoteType={deleteNoteType} onMoveNotes={async (fromId, toId, mapping) => { try { const result = await api.moveNotes(fromId, toId, mapping); hydrate(result.workspace); setDirty(true); notify(`${result.moved.toLocaleString()}개 카드를 옮겼습니다.`); } catch (caught) { setError(caught instanceof Error ? caught.message : '카드를 옮기지 못했습니다.'); throw caught } }} /> : page === 'data' ? <DataPage edits={cellEdits} noteType={selected} onUpdate={updateCell} /> : page === 'fields' ? <FieldsPage noteType={selected} onRename={async (order, name) => { await mutate(() => api.updateField(selected!.id, order, name)) }} onAdd={async (name) => { await mutate(() => api.addField(selected!.id, name)) }} onDelete={async (order, expectedName) => { await mutate(() => api.deleteField(selected!.id, order, expectedName)) }} onReorder={async (order, newOrder) => { await mutate(() => api.reorderField(selected!.id, order, newOrder)) }} onMove={async (order, destination, mode) => { const result = await api.moveFieldContents(selected!.id, order, destination, mode); hydrate(result.workspace); setDirty(true); notify(`${result.changed.toLocaleString()}개 노트에서 내용을 이동했습니다.`); return result.changed }} onClone={async (name) => { await mutate(async () => { const next = await api.cloneNoteType(selected!.id, name, true); setPage('overview'); return next }, '카드를 새 노트 유형으로 옮겼습니다. 저장하면 APKG에 반영됩니다.') }} /> : page === 'media' ? <MediaPage key={mediaRevision} saving={busy} onExport={(mediaType) => exportFile('media', mediaType)} onExportSelected={(storedNames) => exportFile('media', undefined, storedNames)} notify={notify} /> : page === 'design' ? <DesignPage noteType={selected} index={templateIndex} setIndex={setTemplateIndex} drafts={designDrafts} setDrafts={setDesignDrafts} onSave={(mode, value) => mutate(() => mode === 'css' ? api.updateCss(selected!.id, value) : api.updateTemplate(selected!.id, templateIndex, { [mode]: value }), '카드 디자인을 적용했습니다.')} onImportDesign={() => void importAnkiDesign()} notify={notify} /> : <PreviewPage noteType={selected} templateIndex={templateIndex} previewState={previewState} previewHtml={activePreviewHtml} onSide={(side) => dispatchPreview({ type: 'select-side', side })} onNavigate={(delta) => dispatchPreview({ type: 'navigate', delta, total: selected?.notes.length ?? 0 })} clozeCards={clozeCards} onCloze={(ordinal) => dispatchPreview({ type: 'select-cloze', ordinal })} />}</div>
+        <div className={`min-h-0 flex-1 px-3 ${page === 'preview' ? 'pb-0' : 'pb-4'} ${!workspace || page === 'design' || page === 'media' || page === 'preview' ? 'overflow-hidden' : 'overflow-y-auto'}`}>{!workspace ? <Welcome onOpen={choosePackage} busy={busy} dragActive={dragActive} /> : page === 'overview' ? <OverviewPage workspace={workspace} selected={selected} onPage={setPage} onSelect={(id) => { void selectNoteType(id) }} onDeleteNoteType={deleteNoteType} onMoveNotes={moveNotes} /> : page === 'data' ? <DataPage edits={cellEdits} noteType={selected} onUpdate={updateCell} /> : page === 'fields' ? <FieldsPage noteType={selected} onRename={async (order, name) => { await mutate(() => api.updateField(selected!.id, order, name)) }} onAdd={async (name) => { await mutate(() => api.addField(selected!.id, name)) }} onDelete={async (order, expectedName) => { await mutate(() => api.deleteField(selected!.id, order, expectedName)) }} onReorder={async (order, newOrder) => { await mutate(() => api.reorderField(selected!.id, order, newOrder)) }} onMove={async (order, destination, mode) => { const result = await api.moveFieldContents(selected!.id, order, destination, mode); hydrate(result.workspace); setDirty(true); notify(`${result.changed.toLocaleString()}개 노트에서 내용을 이동했습니다.`); return result.changed }} onClone={async (name) => { await mutate(async () => { const next = await api.cloneNoteType(selected!.id, name, true); setPage('overview'); return next }, '카드를 새 노트 유형으로 옮겼습니다. 저장하면 APKG에 반영됩니다.') }} /> : page === 'media' ? <MediaPage key={mediaRevision} saving={busy} onExport={(mediaType) => exportFile('media', mediaType)} onExportSelected={(storedNames) => exportFile('media', undefined, storedNames)} notify={notify} /> : page === 'design' ? <DesignPage noteType={selected} index={templateIndex} setIndex={setTemplateIndex} drafts={designDrafts} setDrafts={setDesignDrafts} onSave={(mode, value) => mutate(() => mode === 'css' ? api.updateCss(selected!.id, value) : api.updateTemplate(selected!.id, templateIndex, { [mode]: value }), '카드 디자인을 적용했습니다.')} onImportDesign={() => void importAnkiDesign()} notify={notify} /> : <PreviewPage noteType={selected} templateIndex={templateIndex} previewState={previewState} previewHtml={activePreviewHtml} onSide={(side) => dispatchPreview({ type: 'select-side', side })} onNavigate={(delta) => dispatchPreview({ type: 'navigate', delta, total: selected?.notes.length ?? 0 })} clozeCards={clozeCards} onCloze={(ordinal) => dispatchPreview({ type: 'select-cloze', ordinal })} />}</div>
       </section>
     </div>
     {toast && <div className={`fixed bottom-7 left-1/2 z-[70] -translate-x-1/2 rounded-xl bg-[#0b1426] px-5 py-3 text-sm font-semibold text-white shadow-2xl ring-1 ring-white/10 transition-opacity duration-300 ${toastVisible ? 'opacity-100' : 'opacity-0'}`}><span className="mr-2 text-emerald-400">✓</span>{toast}</div>}
     {error && <Modal title="작업을 완료하지 못했습니다" description={error} tone="danger" confirmLabel="확인" onConfirm={() => setError('')} />}
     {pendingWork && !error && <UnsavedWorkModal busy={busy} onCancel={() => setPendingWork(null)} onSave={() => void continuePendingWork(true)} onDiscard={() => void continuePendingWork(false)} />}
     {tableImport && <SpreadsheetImportWizard initial={tableImport.preview} onCancel={() => setTableImport(null)} onSheetChange={(sheet) => api.inspectTable(tableImport.path, sheet)} onCreate={async (payload) => { setBusy(true); setError(''); try { replaceWorkspace(await api.createFromTable({ path: tableImport.path, ...payload }), true); setTableImport(null); notify('새 덱 초안을 만들었습니다. 저장 위치를 선택해 주세요.'); } finally { setBusy(false); } }} />}
-    {availableUpdate && !error && !pendingWork && !tableImport && !exitPrompt && <UpdateAvailableModal update={availableUpdate} onDismiss={() => setAvailableUpdate(null)} onOpen={async () => { setAvailableUpdate(null); try { await openUrl(availableUpdate.url) } catch { setError('업데이트 페이지를 열지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.') } }} />}
-    {exitPrompt && !error && <ExitConfirmModal busy={busy} dirty={unsavedWork} onSave={async () => { if (await saveAll()) await confirmExit() }} onCancel={() => setExitPrompt(false)} onConfirm={() => void confirmExit()} />}
+    {availableUpdate && !busy && !error && !pendingWork && !tableImport && !designImport && !recoveryPath && !exitPrompt && <UpdateAvailableModal update={availableUpdate} onDismiss={() => setAvailableUpdate(null)} onOpen={async () => { setAvailableUpdate(null); try { await openUrl(availableUpdate.url) } catch { setError('업데이트 페이지를 열지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.') } }} />}
+    {exitPrompt && !error && !cardRemoval && !importingDesign && !recoveryPath && <ExitConfirmModal busy={busy} dirty={unsavedWork} onSave={async () => { if (await saveAll()) await confirmExit() }} onCancel={() => setExitPrompt(false)} onConfirm={() => void confirmExit()} />}
     {designExportMissing && <DesignExportMissingDialog names={designExportMissing} onCancel={() => setDesignExportMissing(null)} onContinue={() => void finishAnkiDesignExport()} />}
-    {designImport?.step === 'map' && <FieldLinkDialog sources={designImport.fields} destinations={selected?.fields.map((field) => field.name) ?? []} onCancel={() => setDesignImport(null)} onApply={(mapping) => { if (designImport.conflicts.length) setDesignImport({ ...designImport, step: 'conflict', mapping }); else void applyImportedDesign(designImport.path, mapping, false) }} />}
-    {designImport?.step === 'conflict' && <DesignMediaConflictDialog names={designImport.conflicts} onCancel={() => setDesignImport(null)} onKeep={() => void applyImportedDesign(designImport.path, designImport.mapping, false)} onOverwrite={() => void applyImportedDesign(designImport.path, designImport.mapping, true)} />}
+    {designImport?.step === 'map' && <FieldLinkDialog sources={designImport.fields} destinations={selected?.fields.map((field) => field.name) ?? []} onCancel={() => setDesignImport(null)} onApply={(mapping) => { if (designImport.conflicts.length) setDesignImport({ ...designImport, step: 'conflict', mapping }); else void runDesignImport(() => applyImportedDesign(designImport.path, mapping, false)) }} />}
+    {designImport?.step === 'conflict' && <DesignMediaConflictDialog names={designImport.conflicts} onCancel={() => setDesignImport(null)} onKeep={() => void runDesignImport(() => applyImportedDesign(designImport.path, designImport.mapping, false))} onOverwrite={() => void runDesignImport(() => applyImportedDesign(designImport.path, designImport.mapping, true))} />}
+    {importingDesign && !cardRemoval && !error && <Dialog label="디자인 가져오는 중">
+      <div role="status" className="flex items-center gap-3 rounded-xl bg-white p-5 text-sm"><LoaderCircle className="animate-spin" size={18} />디자인을 가져오는 중입니다…</div>
+    </Dialog>}
+    {cardRemoval && <CardRemovalDialog key={cardRemoval.detail.token} {...cardRemoval} />}
+    {recoveryPath && <RecoveryPathDialog path={recoveryPath} onClose={() => setRecoveryPath(null)} />}
   </main>
 }
 
