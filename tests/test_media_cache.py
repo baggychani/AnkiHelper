@@ -32,7 +32,7 @@ class MediaCacheTests(unittest.TestCase):
         self.package = apkg.read_apkg(self.source)
 
     def test_list_uses_original_sizes_and_follows_renames_without_reopening_zip(self):
-        with patch.object(apkg.zipfile, "ZipFile", side_effect=AssertionError("unexpected ZIP open")):
+        with patch("anki_helper.media.zipfile.ZipFile", side_effect=AssertionError("unexpected ZIP open")):
             first = apkg.media_items(self.package)
             self.assertEqual([item["size"] for item in first], [len(data) for _, data in self.entries])
             first[0]["size"] = 0
@@ -48,7 +48,7 @@ class MediaCacheTests(unittest.TestCase):
             path = "/api/media/0"
             preview_path = f"/api/preview-media/{state.preview_token}/0"
             with patch.object(backend, "media_items", side_effect=AssertionError("unexpected full list")), \
-                    patch.object(apkg, "decode_media_payload", wraps=apkg.decode_media_payload) as decode:
+                    patch("anki_helper.media.decode_media_payload", wraps=apkg.decode_media_payload) as decode:
                 initial = client.get(path)
                 self.assertEqual(initial.content, self.entries[0][1])
                 with patch.object(backend.hashlib, "sha256", side_effect=AssertionError("unexpected second hash")):
@@ -75,8 +75,8 @@ class MediaCacheTests(unittest.TestCase):
         apkg.import_media(self.package, [added])
         for staged in self.package.pending_media.values():
             self.addCleanup(staged.unlink, missing_ok=True)
-        with patch.object(apkg, "decode_media_payload", side_effect=AssertionError("unexpected decode")), \
-                patch.object(apkg.hashlib, "sha1", wraps=hashlib.sha1) as sha:
+        with patch("anki_helper.media_index.decode_media_payload", side_effect=AssertionError("unexpected decode")), \
+                patch("anki_helper.media_index.hashlib.sha1", wraps=hashlib.sha1) as sha:
             apkg.save_apkg(self.package, backup=False)
             for call in sha.call_args_list:
                 self.assertNotIn(call.args[0], [data for _, data in self.entries])

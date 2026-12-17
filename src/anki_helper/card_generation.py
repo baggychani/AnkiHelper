@@ -5,10 +5,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from .anki_package import NoteType
+from .models import NoteType
 
 
 # Anki treats only ASCII whitespace and bare br/div tags as editor padding.

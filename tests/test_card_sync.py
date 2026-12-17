@@ -27,7 +27,7 @@ class CardSyncTests(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
-        self.stack.enter_context(patch.object(apkg, "_backup_dir", return_value=self.root))
+        self.stack.enter_context(patch("anki_helper.package_io._backup_dir", return_value=self.root))
         self.package = apkg.create_package_from_table(
             ["Front", "Back"],
             [["sun", "해"], ["moon", "달"]],
@@ -78,7 +78,7 @@ class CardSyncTests(unittest.TestCase):
         fresh = self._confirm(client, "/move-notes", confirmed)
         self.assertNotEqual(fresh, confirmed)
         self._confirm(client, "/move-notes", dict(fresh, mapping={"0": 1, "1": 0}))
-        with patch.object(apkg, "write_apkg_snapshot", side_effect=OSError("disk full")):
+        with patch("anki_helper.package_io.write_apkg_snapshot", side_effect=OSError("disk full")):
             failure = client.post(url, json=fresh)
         self.assertEqual(failure.status_code, 400)
         self.assertIn("복구본", failure.json()["detail"])
@@ -130,7 +130,7 @@ class CardSyncTests(unittest.TestCase):
         args = self.package, self.pair, design, {}
         with self.assertRaises(apkg.CardRemovalRequired) as caught:
             apkg.apply_ankidesign(*args, overwrite_media=True)
-        with patch.object(apkg, "write_apkg_snapshot", side_effect=OSError("disk full")):
+        with patch("anki_helper.package_io.write_apkg_snapshot", side_effect=OSError("disk full")):
             with self.assertRaisesRegex(ValueError, "복구본"):
                 apkg.apply_ankidesign(*args, overwrite_media=True, confirmation_token=caught.exception.detail["token"])
         self.assertEqual(audio.read_bytes(), b"old")

@@ -98,7 +98,7 @@ class MetadataRoundTripTests(unittest.TestCase):
                         else:
                             item.templates[0].front = "<i>{{text:Front}}</i>"
                             item.templates[0].back = "<b>{{Back}}</b>"
-                        with patch.object(apkg, "datetime") as clock:
+                        with patch("anki_helper.collection_writer.datetime") as clock:
                             clock.now.return_value.timestamp.return_value = original_mod
                             apkg.save_apkg(package, target, backup=False)
                         after = _records(target, name, item.id)

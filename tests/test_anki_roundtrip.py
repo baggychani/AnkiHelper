@@ -94,7 +94,7 @@ class AnkiRoundTripTests(unittest.TestCase):
                     item = next(nt for nt in package.note_types if nt.name == "Basic")
                     item.notes[0][1] = "Helper edit"
                     # Make the edit unambiguously newer without relying on a sleep.
-                    with patch("anki_helper.anki_package.datetime") as clock:
+                    with patch("anki_helper.collection_writer.datetime") as clock:
                         clock.now.return_value.timestamp.return_value = col.get_note(moon.id).mod + 10
                         apkg.save_apkg(package, target, backup=False)
                     request = ImportAnkiPackageRequest(package_path=str(target))

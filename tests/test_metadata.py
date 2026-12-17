@@ -84,8 +84,8 @@ class FieldTests(TestCase):
             self.assertNotIn("unknown", item.fields[2].config)
 
     def test_same_second_revisions_wait_and_never_accumulate_future_seconds(self):
-        with patch.object(apkg, "datetime") as clock, patch.object(apkg.time, "time", return_value=101.25), \
-                patch.object(apkg.time, "sleep") as sleep:
+        with patch("anki_helper.collection_writer.datetime") as clock, patch("anki_helper.collection_writer.time.time", return_value=101.25), \
+                patch("anki_helper.collection_writer.time.sleep") as sleep:
             clock.now.return_value.timestamp.return_value = 101.25
             snapshot = apkg._SaveClock(Mock())
             self.assertEqual(snapshot.updated_at(90), 101)

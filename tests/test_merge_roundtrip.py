@@ -52,7 +52,7 @@ class AnkiMergeTests(unittest.TestCase):
                     client.post(url + "/reorder", json={"new_order": 1}).raise_for_status()
                 # Guarantee that the edit is newer even on a sub-second round trip.
                 saved_mod = col.db.scalar("SELECT max(mod) FROM notes")
-                with patch.object(apkg, "datetime") as clock:
+                with patch("anki_helper.collection_writer.datetime") as clock:
                     clock.now.return_value.timestamp.return_value = max(model["mod"], saved_mod) + 10
                     client.post("/api/packages/copy", json={"path": str(target)}).raise_for_status()
 

@@ -5,55 +5,12 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from .card_generation import compile_rules
-
-if TYPE_CHECKING:
-    from .anki_package import DeckPackage, NoteType
-
-
-@dataclass(frozen=True, slots=True)
-class Card:
-    id: int
-    nid: int
-    did: int
-    ordinal: int
-    mod: int
-    usn: int
-    kind: int
-    queue: int
-    due: int
-    interval: int
-    factor: int
-    reps: int
-    lapses: int
-    left: int
-    original_due: int
-    original_deck: int
-    flags: int
-    data: str
-    reviews: int
-
-    @property
-    def home(self) -> int:
-        return self.original_deck or self.did
-
-    @property
-    def reviewed(self) -> bool:
-        return bool(self.reviews or self.reps or self.kind)
-
-
-@dataclass(slots=True)
-class CardIndex:
-    by_note: dict[int, list[Card]] = field(default_factory=dict)
-    rows: dict[int, tuple[str, tuple[str, ...], str]] = field(default_factory=dict)
-    layouts: dict[str, tuple] = field(default_factory=dict)
-    decks: dict[int, str] = field(default_factory=dict)
-    original_blanks: dict[int, int] = field(default_factory=dict)
+from .models import Card, CardIndex, DeckPackage, NoteType
 
 
 def card_layout(item: NoteType) -> tuple:

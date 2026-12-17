@@ -348,7 +348,7 @@ class MediaWorkflowTests(unittest.TestCase):
         other_source = self.root / "other-deck.apkg"
         other_source.write_bytes(b"stand-in bytes; copy2 does not validate apkg content")
 
-        with patch("anki_helper.anki_package._backup_dir", return_value=backup_dir):
+        with patch("anki_helper.package_io._backup_dir", return_value=backup_dir):
             unrelated_backup = _backup_source(other_source)
             for _ in range(MAX_BACKUPS_PER_SOURCE + 5):
                 _backup_source(self.package.source)
@@ -370,7 +370,7 @@ class MediaWorkflowTests(unittest.TestCase):
             path.write_bytes(b"other deck")
         legacy = backup_dir / "Deck_20260901-000000.apkg"
         legacy.write_bytes(b"legacy backup of unknown source")
-        with patch("anki_helper.anki_package._backup_dir", return_value=backup_dir):
+        with patch("anki_helper.package_io._backup_dir", return_value=backup_dir):
             protected = [_backup_source(path) for path in unrelated]
             for _ in range(MAX_BACKUPS_PER_SOURCE + 5):
                 _backup_source(source)

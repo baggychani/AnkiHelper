@@ -98,7 +98,7 @@ class SaveIdentityTests(unittest.TestCase):
             with self.subTest(normalized=normalized):
                 package = self._package(normalized)
                 before = self._revisions(package)
-                with patch("anki_helper.anki_package.datetime") as clock:
+                with patch("anki_helper.collection_writer.datetime") as clock:
                     clock.now.return_value.timestamp.return_value = before[0][1] + 10
                     package.note_types[0].css += ".example { color: navy }"
                     save_apkg(package, backup=False)

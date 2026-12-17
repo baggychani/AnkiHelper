@@ -88,7 +88,7 @@ class TableMediaTests(unittest.TestCase):
                 chosen.templates.append(apkg.Template("Second", "{{Back}}", '<img src="_second.jpg">'))
                 chosen.css = '@font-face{src:url("./_font.woff2")}'
                 rows = [["first", "[sound:new.mp3]"], ["note.jpg", '<img src="new%20image.jpg">[sound:new.mp3]']]
-                with patch.object(apkg, "_media_bytes", wraps=apkg._media_bytes) as read:
+                with patch("anki_helper.tables._media_bytes", wraps=apkg._media_bytes) as read:
                     result = self._create(source, rows)
                     self.assertCountEqual(used, [source.media[call.args[1]] for call in read.call_args_list])
                 self._assert_media(result, used)

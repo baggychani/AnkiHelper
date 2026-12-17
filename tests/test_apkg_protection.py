@@ -58,7 +58,7 @@ class PackageProtectionTests(unittest.TestCase):
                 self.assertEqual("[sound:one.mp3]", apkg.read_apkg(dest).note_types[0].notes[0][1])
                 self.assertEqual(original, source.read_bytes())
                 self.assertEqual(b"ID3-test", client.get("/api/media/0").content)
-            with patch.object(apkg, "_backup_dir", return_value=self.root):
+            with patch("anki_helper.package_io._backup_dir", return_value=self.root):
                 result = client.post("/api/packages/save", json={})
                 result.raise_for_status()
                 self.assertEqual(original, Path(result.json()["backup"]).read_bytes())
@@ -161,7 +161,7 @@ class PackageProtectionTests(unittest.TestCase):
         return dest
 
     def test_stale_media_selection_cannot_target_another_file_after_reindex(self) -> None:
-        with TestClient(backend.app) as client, patch.object(apkg, "_backup_dir", return_value=self.root):
+        with TestClient(backend.app) as client, patch("anki_helper.package_io._backup_dir", return_value=self.root):
             self._open(client, self._modern())
             client.delete("/api/media/0?expected_name=a.mp3").raise_for_status()
             client.post("/api/packages/save", json={}).raise_for_status()

@@ -196,7 +196,7 @@ class CardRoundTripTests(unittest.TestCase):
                 package = apkg.read_apkg(source)
                 reverse, basic = _type(package, REVERSED), _type(package, BASIC)
                 mapping = {0: 0, 1: 1}
-                with patch.object(apkg, "_backup_dir", return_value=root):
+                with patch("anki_helper.package_io._backup_dir", return_value=root):
                     with self.assertRaises(apkg.CardRemovalRequired) as caught:
                         apkg.move_notes_between_types(package, reverse, basic, mapping)
                     detail = caught.exception.detail
@@ -277,7 +277,7 @@ class CardRoundTripTests(unittest.TestCase):
                 package = apkg.read_apkg(source)
                 apkg.move_notes_between_types(package, _type(package, BASIC), _type(package, REVERSED))
                 _type(package, CLOZE).notes[0][0] += " {{c2::blue}}"
-                with patch.object(apkg, "datetime") as clock:
+                with patch("anki_helper.collection_writer.datetime") as clock:
                     clock.now.return_value.timestamp.return_value = col.db.scalar("SELECT max(mod) FROM notes") + 10
                     apkg.save_apkg(package, target, backup=False)
                 saved = apkg.read_apkg(target)

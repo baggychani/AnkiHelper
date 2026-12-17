@@ -173,7 +173,7 @@ class BackendApiTests(unittest.TestCase):
             save_path = self.root / "saved.apkg"
             backup_dir = self.root / "backups"
             backup_dir.mkdir()
-            with patch("anki_helper.anki_package._backup_dir", return_value=backup_dir):
+            with patch("anki_helper.package_io._backup_dir", return_value=backup_dir):
                 saved = client.post("/api/packages/save", json={"path": str(save_path)})
             self.assertEqual(200, saved.status_code, saved.text)
             self.assertTrue(save_path.is_file())
