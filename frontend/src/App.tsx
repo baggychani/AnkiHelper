@@ -473,6 +473,11 @@ function App() {
     if (busy || fileAction.current) return false
     setBusy(true)
     try {
+      // Let field edits rewrite the latest template, including unapplied editor drafts.
+      if (page === 'fields' && selected) {
+        if (!(await flushDesignDrafts())) return false
+        clearTypeDrafts(selected.id)
+      }
       hydrate(await operation())
       setDirty(true)
       if (success) notify(success)

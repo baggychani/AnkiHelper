@@ -101,6 +101,28 @@ async function openDesign() {
   return user
 }
 
+it('applies pending design changes before renaming a field so stale drafts cannot restore old names', async () => {
+  const user = await openDesign()
+  const applied = structuredClone(initial)
+  applied.note_types[0].templates[0].front = '<b>{{text:Front}}</b>'
+  vi.spyOn(api, 'updateTemplate').mockResolvedValue(applied)
+  const renamed = structuredClone(applied)
+  renamed.note_types[0].fields[0].name = 'Word'
+  renamed.note_types[0].templates[0].front = '<b>{{text:Word}}</b>'
+  vi.spyOn(api, 'updateField').mockResolvedValue(renamed)
+  setCode('<b>{{text:Front}}</b>')
+  await user.click(screen.getByRole('button', { name: '필드 관리' }))
+  const field = await screen.findByDisplayValue('Front')
+  await user.clear(field)
+  await user.type(field, 'Word')
+  await user.tab()
+  await waitFor(() => expect(api.updateField).toHaveBeenCalledWith('source', 0, 'Word'))
+  expect(api.updateTemplate).toHaveBeenCalledBefore(vi.mocked(api.updateField))
+  await user.click(screen.getByRole('button', { name: '카드 디자인' }))
+  await screen.findByLabelText('카드 템플릿 코드')
+  expect(codeValue()).toBe('<b>{{text:Word}}</b>')
+})
+
 it('requires fresh approval if the direct design import would remove a different number of cards', async () => {
   const user = await openDesign()
   const saved = structuredClone(initial)

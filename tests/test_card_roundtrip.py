@@ -278,7 +278,7 @@ class CardRoundTripTests(unittest.TestCase):
                 apkg.move_notes_between_types(package, _type(package, BASIC), _type(package, REVERSED))
                 _type(package, CLOZE).notes[0][0] += " {{c2::blue}}"
                 with patch.object(apkg, "datetime") as clock:
-                    clock.now.return_value.timestamp.return_value = max(basic.mod, cloze.mod) + 10
+                    clock.now.return_value.timestamp.return_value = col.db.scalar("SELECT max(mod) FROM notes") + 10
                     apkg.save_apkg(package, target, backup=False)
                 saved = apkg.read_apkg(target)
                 self.assertEqual(len(saved.card_index.by_note[basic.id]), 2)

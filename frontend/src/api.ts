@@ -1,4 +1,4 @@
-export type Field = { name: string; order: number }
+export type Field = { name: string; order: number; protected?: boolean }
 export type Template = { name: string; front: string; back: string }
 export type NoteType = {
   id: string

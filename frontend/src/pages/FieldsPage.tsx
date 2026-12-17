@@ -120,6 +120,7 @@ export function FieldsPage({ noteType, onRename, onAdd, onDelete, onReorder, onM
   return <div className="mx-auto max-w-[1420px] space-y-5">
     <Card title="필드 구성">
       <p className="-mt-2 mb-5 text-sm text-slate-400">이름을 바꾸면 카드 디자인의 필드 참조도 함께 바뀝니다. 위·아래 버튼으로 순서를 바꾸고, 내용이 잘못된 칸에 들어갔다면 이동 버튼으로 텍스트와 미디어를 옮길 수 있습니다.</p>
+      <p className="-mt-2 mb-4 text-sm text-slate-600">필드 수나 순서를 바꾸면 기존 Anki 컬렉션에 다시 가져올 때 충돌할 수 있습니다. 병합해도 기존 순서가 유지될 수 있으니 정렬 기준을 확인하세요.</p>
       <div className="mb-5 overflow-auto rounded-xl border border-slate-200">
         <table className="min-w-full text-left text-sm">
           <thead className="bg-slate-50 text-xs text-slate-400"><tr>{noteType.fields.map((field) => <th key={field.order} className="px-3 py-2 font-semibold">{field.name}</th>)}</tr></thead>
@@ -133,9 +134,15 @@ export function FieldsPage({ noteType, onRename, onAdd, onDelete, onReorder, onM
             <button title="아래로" disabled={index >= noteType.fields.length - 1} onClick={() => void onReorder(field.order, field.order + 1)} className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-20"><ChevronDown size={14} /></button>
           </div>
           <span className="w-7 text-xs font-bold text-slate-400">{String(field.order + 1).padStart(2, '0')}</span>
-          <input defaultValue={field.name} onBlur={(event) => { const value = event.currentTarget.value.trim(); if (value && value !== field.name) void onRename(field.order, value) }} className="min-w-0 flex-1 bg-transparent text-sm font-medium outline-none" />
+          <input aria-label={`${field.order + 1}번 필드 이름`} defaultValue={field.name} onBlur={(event) => {
+            const value = event.currentTarget.value.trim()
+            event.currentTarget.value = field.name
+            if (value && value !== field.name) void onRename(field.order, value)
+          }} className="min-w-0 flex-1 bg-transparent text-sm font-medium focus-visible:outline-indigo-500" />
           <button title="내용 이동" onClick={() => void openMove(field)} className="rounded-lg p-2 text-indigo-600 hover:bg-indigo-50"><ArrowRightLeft size={15} /></button>
-          <button title="필드 삭제" onClick={() => setDeleting(field)} disabled={noteType.fields.length <= 1} className="rounded-lg p-2 text-rose-500 hover:bg-rose-50 disabled:opacity-25"><Trash2 size={15} /></button>
+          {field.protected
+            ? <span className="text-xs text-slate-600" title="Anki에서 삭제를 제한한 필드입니다">삭제 보호</span>
+            : <button title="필드 삭제" onClick={() => setDeleting(field)} disabled={noteType.fields.length <= 1} className="rounded-lg p-2 text-rose-500 hover:bg-rose-50 disabled:opacity-25"><Trash2 size={15} /></button>}
         </div>
       ))}</div>
       <form className="mt-4 flex gap-2" onSubmit={async (event) => { event.preventDefault(); if (newName.trim()) { await onAdd(newName.trim()); setNewName('') } }}>
@@ -145,7 +152,7 @@ export function FieldsPage({ noteType, onRename, onAdd, onDelete, onReorder, onM
     </Card>
 
     <Card title="새 노트 유형으로 저장">
-      <p className="-mt-2 mb-4 text-sm leading-6 text-slate-400">지금 구성을 <b className="font-semibold text-slate-600">새 노트 유형</b>으로 만들고, <b className="font-semibold text-slate-600">카드도 함께 옮깁니다</b>. 원래 유형은 카드 0개가 됩니다.<br />Anki에서 기존 공유 유형을 덮어쓰지 않으려면 이 방법이 안전합니다.</p>
+      <p className="-mt-2 mb-4 text-sm leading-6 text-slate-600">지금 구성으로 새 유형을 만들고 현재 유형의 노트와 카드를 모두 옮깁니다. 원래 유형은 비어 있게 됩니다.<br />기존 Anki 컬렉션에 다시 가져올 때는 이미 있는 노트의 유형이 유지될 수 있습니다.</p>
       <div className="flex gap-2">
         <input value={cloneName} onChange={(event) => setCloneName(event.target.value)} placeholder="새 노트 유형 이름" className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none" />
         <button

@@ -73,6 +73,8 @@ from .anki_package import (
     rename_media,
     render_template,
     reorder_field,
+    rewrite_template_fields,
+    validate_field_name,
     write_apkg_snapshot,
     save_as_note_type,
     split_field_content,
@@ -430,7 +432,7 @@ def _note_type_data(note_type: NoteType, package: DeckPackage) -> dict:
         "blank_card_count": blank,
         "id": note_type.id,
         "name": note_type.name,
-        "fields": [asdict(field) for field in note_type.fields],
+        "fields": [field.public() for field in note_type.fields],
         "templates": [asdict(template) for template in note_type.templates],
         "css": note_type.css,
         "notes": note_type.notes,
@@ -869,7 +871,7 @@ def inspect_note_type_source(payload: NoteTypeSourceRequest) -> dict:
                 {
                     "id": item.id,
                     "name": item.name,
-                    "fields": [asdict(field) for field in sorted(item.fields, key=lambda f: f.order)],
+                    "fields": [field.public() for field in sorted(item.fields, key=lambda f: f.order)],
                     "template_count": len(item.templates),
                 }
                 for item in package.note_types
@@ -1224,12 +1226,17 @@ def update_css(note_type_id: str, patch: CssPatch) -> dict:
     return _workspace_data() or {}
 
 
+def _validated_field_name(name: str) -> str:
+    try:
+        return validate_field_name(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.patch("/api/note-types/{note_type_id}/fields/{field_order}")
 def update_field(note_type_id: str, field_order: int, patch: FieldPatch) -> dict:
     note_type = _get_note_type(note_type_id)
-    name = patch.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="필드 이름을 비워 둘 수 없습니다.")
+    name = _validated_field_name(patch.name)
     field = next((item for item in note_type.fields if item.order == field_order), None)
     if field is None:
         raise HTTPException(status_code=404, detail="필드를 찾지 못했습니다.")
@@ -1237,19 +1244,16 @@ def update_field(note_type_id: str, field_order: int, patch: FieldPatch) -> dict
         raise HTTPException(status_code=400, detail="같은 이름의 필드가 이미 있습니다.")
     old_name = field.name
     field.name = name
-    token_pattern = re.compile(r"(\{\{(?:[#^/])?\s*)" + re.escape(old_name) + r"(\s*(?::[^{}]+)?\s*\}\})")
     for template in note_type.templates:
-        template.front = token_pattern.sub(r"\g<1>" + name + r"\g<2>", template.front)
-        template.back = token_pattern.sub(r"\g<1>" + name + r"\g<2>", template.back)
+        template.front = rewrite_template_fields(template.front, {old_name: name})
+        template.back = rewrite_template_fields(template.back, {old_name: name})
     return _workspace_data() or {}
 
 
 @app.post("/api/note-types/{note_type_id}/fields")
 def add_field(note_type_id: str, payload: FieldCreate) -> dict:
     note_type = _get_note_type(note_type_id)
-    name = payload.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="필드 이름을 입력해 주세요.")
+    name = _validated_field_name(payload.name)
     if any(item.name.casefold() == name.casefold() for item in note_type.fields):
         raise HTTPException(status_code=400, detail="같은 이름의 필드가 이미 있습니다.")
     note_type.fields.append(Field(name=name, order=len(note_type.fields)))
@@ -1269,16 +1273,21 @@ def delete_field(note_type_id: str, field_order: int, expected_name: str | None 
     old_name = note_type.fields[field_index].name
     if expected_name is not None and old_name != expected_name:
         raise HTTPException(status_code=409, detail="필드 순서가 변경되었습니다. 삭제할 필드를 다시 선택해 주세요.")
+    if note_type.fields[field_index].protected:
+        raise HTTPException(status_code=400, detail="Anki에서 삭제를 제한한 필드입니다.")
     del note_type.fields[field_index]
+    if note_type.sort_field == field_index:
+        note_type.sort_field = 0
+    elif note_type.sort_field > field_index:
+        note_type.sort_field -= 1
     for index, field in enumerate(note_type.fields):
         field.order = index
     for values in note_type.notes:
         if field_index < len(values):
             del values[field_index]
-    token_pattern = re.compile(r"\{\{(?:[#^/])?\s*" + re.escape(old_name) + r"(?:\s*:[^{}]+)?\s*\}\}")
     for template in note_type.templates:
-        template.front = token_pattern.sub("", template.front)
-        template.back = token_pattern.sub("", template.back)
+        template.front = rewrite_template_fields(template.front, {old_name: None})
+        template.back = rewrite_template_fields(template.back, {old_name: None})
     return _workspace_data() or {}
 
 

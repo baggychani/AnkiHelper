@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import time
 import shutil
 import unicodedata
 from collections import Counter, deque
@@ -66,6 +67,24 @@ MAX_MEDIA_FILENAME_BYTES = 180
 class Field:
     name: str
     order: int
+    # Store the original identity across renames, moves, clones and name reuse.
+    source_name: str | None = dataclass_field(default=None, repr=False, compare=False)
+    config: dict | bytes | None = dataclass_field(default=None, repr=False, compare=False)
+
+    def public(self) -> dict[str, str | int]:
+        data: dict[str, str | int] = {"name": self.name, "order": self.order}
+        if self.protected:
+            data["protected"] = True
+        return data
+
+    @property
+    def protected(self) -> bool:
+        if isinstance(self.config, dict):
+            return bool(self.config.get("preventDeletion"))
+        numbers: dict[int, int] = {}
+        if self.config:
+            _protobuf_parts(self.config, numbers)
+        return bool(numbers.get(11))
 
 
 @dataclass(slots=True)
@@ -89,6 +108,7 @@ class NoteType:
     deck_overrides: dict[int, int] = dataclass_field(default_factory=dict)
     # Unsaved copies have no note or card IDs. Keep only their home deck by row.
     copy_decks: dict[int, int] = dataclass_field(default_factory=dict)
+    original_stock_kind: int | None = None
 
 
 @dataclass(slots=True)
@@ -314,7 +334,7 @@ def _read_legacy_collection(
     note_types: list[NoteType] = []
     for model_id, model in models.items():
         fields = sorted(
-            (Field(name=item["name"], order=int(item["ord"])) for item in model.get("flds", [])),
+            (Field(item["name"], int(item["ord"]), item["name"], item) for item in model.get("flds", [])),
             key=lambda field: field.order,
         )
         records = sorted(model.get("tmpls", []), key=lambda t: int(t.get("ord") or 0))
@@ -332,6 +352,7 @@ def _read_legacy_collection(
                 notes=notes_by_model.get(str(model_id), []),
                 is_cloze=model.get("type", 0) == 1,
                 sort_field=int(model.get("sortf") or 0),
+                original_stock_kind=model.get("originalStockKind"),
                 deck_overrides={i: int(t["did"]) for i, t in enumerate(records) if t.get("did")},
             )
         )
@@ -344,8 +365,8 @@ def _read_normalized_collection(
     """Read Anki's normalized schema used inside collection.anki21b."""
     note_type_rows = connection.execute("SELECT id, name, config FROM notetypes ORDER BY id").fetchall()
     fields_by_type: dict[int, list[Field]] = {}
-    for type_id, order, name in connection.execute("SELECT ntid, ord, name FROM fields ORDER BY ntid, ord"):
-        fields_by_type.setdefault(type_id, []).append(Field(name=name, order=order))
+    for type_id, order, name, config in connection.execute("SELECT ntid, ord, name, config FROM fields ORDER BY ntid, ord"):
+        fields_by_type.setdefault(type_id, []).append(Field(name, order, name, config))
 
     templates_by_type: dict[int, list[Template]] = {}
     overrides: dict[int, dict[int, int]] = {}
@@ -384,6 +405,7 @@ def _read_normalized_collection(
                 notes=notes_by_type.get(type_id, []),
                 is_cloze=numbers.get(1, 0) == 1,
                 sort_field=numbers.get(2, 0),
+                original_stock_kind=numbers.get(9),
                 deck_overrides=overrides.get(type_id, {}),
             )
         )
@@ -509,8 +531,12 @@ def _replace_protobuf_text(blob: bytes, field_number: int, text: str) -> bytes:
 
 def _replace_protobuf_bytes(blob: bytes, field_number: int, values: list[bytes]) -> bytes:
     """Replace all occurrences of a length-delimited field, preserving unknown data."""
-    _protobuf_parts(blob)  # Never write a partially decoded, malformed message.
     replacement = b"".join(_protobuf_bytes_field(field_number, value) for value in values)
+    return _replace_protobuf_field(blob, field_number, 2, replacement)
+
+
+def _replace_protobuf_field(blob: bytes, field_number: int, wire: int, replacement: bytes) -> bytes:
+    _protobuf_parts(blob)  # Never write a partially decoded, malformed message.
     output = bytearray()
     index = 0
     replaced = False
@@ -529,7 +555,7 @@ def _replace_protobuf_bytes(blob: bytes, field_number: int, values: list[bytes])
             index += 4
         else:
             raise ValueError("지원하지 않는 protobuf 형식입니다.")
-        if field == field_number and wire_type == 2:
+        if field == field_number and wire_type == wire:
             if not replaced:
                 output.extend(replacement)
                 replaced = True
@@ -625,8 +651,10 @@ _NOTE_HTML = re.compile(
     r"<!--.*?-->|<(script|style)\b[^>]*>.*?</\1\s*>|<[^>]*>", re.IGNORECASE | re.DOTALL,
 )
 _NOTE_MEDIA = re.compile(
-    r"""<(?:img|audio|video)\b[^>]*?\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE,
+    r"""<(?:img|audio|video|source|object)\b[^>]*?\s(?:src|data)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+    re.IGNORECASE,
 )
+_NOTE_ENTITY = re.compile(r"&(?:(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z0-9]+);)?")
 
 
 def _note_text(value: str) -> str:
@@ -634,7 +662,26 @@ def _note_text(value: str) -> str:
         media = _NOTE_MEDIA.match(match[0])
         return f" {next(v for v in media.groups() if v is not None)} " if media else ""
 
-    return html.unescape(_NOTE_HTML.sub(strip_tag, value)).replace("\xa0", " ")
+    def decode(match: re.Match) -> str:
+        key = match[1] or ""
+        if key.startswith("#x"):
+            code = int(key[2:], 16)
+        elif key.startswith("#"):
+            code = int(key[1:])
+        else:
+            code = html.entities.name2codepoint[key]
+        if 0xD800 <= code <= 0xDFFF:
+            raise ValueError("invalid Unicode scalar")
+        return chr(code)
+
+    text = _NOTE_HTML.sub(strip_tag, unicodedata.normalize("NFC", value))
+    if "&" in text:
+        # Anki falls back to the entire literal string on an unknown entity.
+        try:
+            return _NOTE_ENTITY.sub(decode, text).replace("\xa0", " ")
+        except (KeyError, ValueError, OverflowError):
+            pass
+    return text
 
 
 def _note_metadata(values: list[str], sort_field: int) -> tuple[str, int]:
@@ -714,10 +761,12 @@ def reorder_field(note_type: NoteType, field_order: int, new_order: int) -> None
     if field_order == new_order:
         return
 
+    sort_field = note_type.fields[note_type.sort_field] if 0 <= note_type.sort_field < count else note_type.fields[0]
     field = note_type.fields.pop(field_order)
     note_type.fields.insert(new_order, field)
     for index, item in enumerate(note_type.fields):
         item.order = index
+    note_type.sort_field = sort_field.order
 
     for values in note_type.notes:
         while len(values) < count:
@@ -969,6 +1018,21 @@ def _legacy_template_record(template: Template, index: int, base: dict[str, Any]
     return record
 
 
+class _SaveClock:
+    """Anki compares whole seconds. Wait at most once per snapshot for a tie."""
+
+    def __init__(self, connection: sqlite3.Connection):
+        self.start = self.stamp = int(datetime.now().timestamp())
+        connection.create_function("updated_at", 1, self.updated_at)
+
+    def updated_at(self, previous: int) -> int:
+        if self.stamp == self.start == previous:
+            # Never keep incrementing a future timestamp across rapid saves.
+            time.sleep(max(0, min(1, self.start + 1 - time.time())))
+            self.stamp += 1
+        return self.stamp
+
+
 def _sync_note_rows(connection: sqlite3.Connection, package: DeckPackage, note_type: NoteType, type_id: int) -> None:
     key = str(type_id)
     note_ids = list(package.note_ids.get(key, []))
@@ -985,8 +1049,8 @@ def _sync_note_rows(connection: sqlite3.Connection, package: DeckPackage, note_t
             if original and original[0] == key and original[1] == tuple(values):
                 continue
             connection.execute(
-                "UPDATE notes SET flds=?, mid=?, mod=?, usn=-1, sfld=?, csum=? WHERE id=?",
-                ("\x1f".join(values), type_id, mod, *_note_metadata(values, note_type.sort_field), nid),
+                "UPDATE notes SET flds=?, mid=?, mod=updated_at(mod), usn=-1, sfld=?, csum=? WHERE id=?",
+                ("\x1f".join(values), type_id, *_note_metadata(values, note_type.sort_field), nid),
             )
             continue
         nid = _alloc_note_id(connection)
@@ -1001,131 +1065,173 @@ def _sync_note_rows(connection: sqlite3.Connection, package: DeckPackage, note_t
     package.note_ids[key] = note_ids
 
 
+def _field_mapping(previous: list[str], fields: list[Field]) -> dict[str, str | None]:
+    current = {field.source_name: field.name for field in fields if field.source_name is not None}
+    return {name: current.get(name) for name in previous if current.get(name) != name}
+
+
+def _legacy_field(field: Field) -> dict:
+    """Preserve raw field options and convert normalized settings for new table decks."""
+    if isinstance(field.config, dict):
+        return {**field.config, "name": field.name, "ord": field.order}
+    options = {"font": "Arial", "size": 20, "rtl": False, "sticky": False}
+    if isinstance(field.config, bytes):
+        numbers: dict[int, int] = {}
+        parts = _protobuf_parts(field.config, numbers)
+        options.update(
+            font=_decode_protobuf_text(parts, 3) or "Arial", size=numbers.get(4, 20),
+            description=_decode_protobuf_text(parts, 5),
+        )
+        for key, number in (("sticky", 1), ("rtl", 2), ("plainText", 6), ("collapsed", 7),
+                            ("excludeFromSearch", 8), ("preventDeletion", 11)):
+            options[key] = bool(numbers.get(number))
+        if 9 in numbers:
+            # Anki's signed int64 IDs are encoded as unsigned protobuf varints.
+            options["id"] = numbers[9] if numbers[9] < 2**63 else numbers[9] - 2**64
+        if 10 in numbers:
+            options["tag"] = numbers[10]
+    options.setdefault("id", uuid4().int >> 65)
+    return {**options, "name": field.name, "ord": field.order}
+
+
 def _write_legacy_changes(connection: sqlite3.Connection, package: DeckPackage) -> None:
-    row = connection.execute("SELECT models FROM col").fetchone()
-    models: dict[str, Any] = json.loads(row[0])
-    for note_type in package.note_types:
-        if note_type.id in models or not note_type.source_id or note_type.source_id not in models:
+    models = json.loads(connection.execute("SELECT models FROM col").fetchone()[0])
+    clock = _SaveClock(connection)
+    changed = bool(package.removed_note_type_ids)
+    for item in package.note_types:
+        if item.id in models or not item.source_id or item.source_id not in models:
             continue
-        new_id = str(max([int(key) for key in models if str(key).isdigit()] + [int(datetime.now().timestamp() * 1000)]) + 1)
-        model = json.loads(json.dumps(models[note_type.source_id]))
-        model["id"] = int(new_id)
-        model["name"] = note_type.name
-        models[new_id] = model
-        previous_id = note_type.id
-        note_type.id = new_id
-        package.note_ids[new_id] = package.note_ids.pop(previous_id, [])
-        package.note_tags[new_id] = package.note_tags.pop(previous_id, [])
-    for note_type in package.note_types:
-        model = models.get(note_type.id)
+        new_id = str(max([int(k) for k in models if k.isdigit()] + [int(datetime.now().timestamp() * 1000)]) + 1)
+        models[new_id] = {**deepcopy(models[item.source_id]), "id": int(new_id)}
+        package.note_ids[new_id] = package.note_ids.pop(item.id, [])
+        package.note_tags[new_id] = package.note_tags.pop(item.id, [])
+        item.id = new_id
+    for item in package.note_types:
+        model = models.get(item.id)
         if model is None:
-            raise ValueError(f"저장할 노트 유형의 원본을 찾을 수 없습니다: {note_type.name}")
-        original_fields = model.get("flds", [])
-        fields_by_name = {item.get("name"): item for item in original_fields if isinstance(item, dict)}
-        model["flds"] = []
-        for index, field in enumerate(note_type.fields):
-            base = fields_by_name.get(field.name)
-            if base is None and index < len(original_fields) and isinstance(original_fields[index], dict):
-                # Fall back to position only when the name is brand-new.
-                base = original_fields[index] if original_fields[index].get("name") == field.name else None
+            raise ValueError(f"저장할 노트 유형의 원본을 찾을 수 없습니다: {item.name}")
+        fields = [_legacy_field(f) for f in item.fields]
+        mapping = _field_mapping([f["name"] for f in model.get("flds", [])], item.fields)
+        originals = sorted(model.get("tmpls", []), key=lambda t: int(t.get("ord") or 0))
+        templates = []
+        for i, template in enumerate(item.templates):
+            base = originals[i] if i < len(originals) else None
+            record = _legacy_template_record(template, i, base)
             if base is None:
-                base = {"font": "Arial", "size": 20, "rtl": False, "sticky": False}
-            model["flds"].append({**base, "name": field.name, "ord": index})
-        original_templates = sorted(model.get("tmpls", []), key=lambda t: int(t.get("ord") or 0))
-        model["tmpls"] = original_templates
-        stored_template_count = len(original_templates) if isinstance(original_templates, list) else 0
-        if stored_template_count == len(note_type.templates):
-            for index, template in enumerate(note_type.templates):
-                if index < len(original_templates):
-                    original_templates[index]["name"] = template.name
-                    original_templates[index]["qfmt"] = template.front
-                    original_templates[index]["afmt"] = template.back
-        else:
-            model["tmpls"] = [
-                _legacy_template_record(
-                    template,
-                    index,
-                    original_templates[index] if index < stored_template_count and isinstance(original_templates[index], dict) else None,
-                )
-                for index, template in enumerate(note_type.templates)
-            ]
-        if package.card_index.layouts.get(note_type.id) != card_layout(note_type):
-            model["req"] = compile_rules(note_type).requirements()
-        model["css"] = note_type.css
-        _sync_note_rows(connection, package, note_type, int(note_type.id))
+                record["id"] = uuid4().int >> 65
+            for key in ("bqfmt", "bafmt"):
+                if record.get(key):
+                    record[key] = rewrite_template_fields(record[key], mapping)
+            if record != base and "mod" in record:
+                record.update(mod=clock.updated_at(int(record["mod"])), usn=-1)
+            templates.append(record)
+        updates = {}
+        if fields != sorted(model.get("flds", []), key=lambda f: f["ord"]):
+            updates["flds"] = fields
+        if templates != originals:
+            updates["tmpls"] = templates
+        if item.name != model.get("name"):
+            updates["name"] = item.name
+        if item.css != model.get("css", ""):
+            updates["css"] = item.css
+        if item.sort_field != model.get("sortf", 0):
+            updates["sortf"] = item.sort_field
+        if package.card_index.layouts.get(item.id) != card_layout(item):
+            updates["req"] = compile_rules(item).requirements()
+        if updates:
+            model.update(updates, mod=clock.updated_at(int(model.get("mod") or 0)), usn=-1)
+            changed = True
+        _sync_note_rows(connection, package, item, int(item.id))
     _purge_removed_note_types_legacy(connection, package, models)
-    connection.execute("UPDATE col SET models=?, mod=strftime('%s','now'), usn=-1", (json.dumps(models, ensure_ascii=False),))
+    if changed:
+        connection.execute("UPDATE col SET models=?, mod=?, usn=-1", (json.dumps(models, ensure_ascii=False), clock.stamp * 1000))
 
 
 def _write_normalized_changes(connection: sqlite3.Connection, package: DeckPackage) -> None:
-    for note_type in package.note_types:
-        if note_type.id.isdigit() or not note_type.source_id or not note_type.source_id.isdigit():
+    clock = _SaveClock(connection)
+    now = clock.start
+    # Materialize every clone before changing its source. Keep field/template IDs
+    # and opaque configuration until we know which records actually changed.
+    for item in package.note_types:
+        if item.id.isdigit() or not item.source_id or not item.source_id.isdigit():
             continue
-        source_id = int(note_type.source_id)
-        new_id = max(int(connection.execute("SELECT COALESCE(MAX(id), 0) FROM notetypes").fetchone()[0]) + 1, int(datetime.now().timestamp() * 1000))
-        source_row = connection.execute("SELECT mtime_secs, usn, config FROM notetypes WHERE id=?", (source_id,)).fetchone()
-        if source_row is None:
-            raise ValueError(f"복제할 노트 유형의 원본을 찾을 수 없습니다: {note_type.name}")
-        config = _with_card_requirements(_replace_protobuf_text(source_row[2], 3, note_type.css), note_type)
-        connection.execute("INSERT INTO notetypes (id, name, mtime_secs, usn, config) VALUES (?, ?, strftime('%s','now'), -1, ?)", (new_id, note_type.name, config))
-        source_fields = connection.execute("SELECT ord, config FROM fields WHERE ntid=? ORDER BY ord", (source_id,)).fetchall()
-        for index, field in enumerate(note_type.fields):
-            field_config = source_fields[index][1] if index < len(source_fields) else b""
-            connection.execute("INSERT INTO fields (ntid, ord, name, config) VALUES (?, ?, ?, ?)", (new_id, index, field.name, field_config))
-        source_templates = connection.execute("SELECT ord, mtime_secs, usn, config FROM templates WHERE ntid=? ORDER BY ord", (source_id,)).fetchall()
-        for index, template in enumerate(note_type.templates):
-            template_config = source_templates[index][3] if index < len(source_templates) else b""
-            template_config = _replace_protobuf_text(_replace_protobuf_text(template_config, 1, template.front), 2, template.back)
-            connection.execute("INSERT INTO templates (ntid, ord, name, mtime_secs, usn, config) VALUES (?, ?, ?, strftime('%s','now'), -1, ?)", (new_id, index, template.name, template_config))
-        previous_id = note_type.id
-        note_type.id = str(new_id)
-        package.note_ids[note_type.id] = package.note_ids.pop(previous_id, [])
-        package.note_tags[note_type.id] = package.note_tags.pop(previous_id, [])
-    for note_type in package.note_types:
-        if not note_type.id.isdigit():
-            raise ValueError(f"저장할 노트 유형의 원본을 찾을 수 없습니다: {note_type.name}")
-        type_id = int(note_type.id)
-        original = connection.execute("SELECT name, config FROM notetypes WHERE id=?", (type_id,)).fetchone()
+        source = int(item.source_id)
+        new_id = max(connection.execute("SELECT COALESCE(MAX(id), 0) FROM notetypes").fetchone()[0] + 1,
+                     int(datetime.now().timestamp() * 1000))
+        if not connection.execute(
+            "INSERT INTO notetypes (id,name,mtime_secs,usn,config) SELECT ?,?,?,-1,config FROM notetypes WHERE id=?",
+            (new_id, item.name, now, source),
+        ).rowcount:
+            raise ValueError(f"복제할 노트 유형의 원본을 찾을 수 없습니다: {item.name}")
+        connection.execute("INSERT INTO fields (ntid,ord,name,config) SELECT ?,ord,name,config FROM fields WHERE ntid=?",
+                           (new_id, source))
+        connection.execute(
+            "INSERT INTO templates (ntid,ord,name,mtime_secs,usn,config) "
+            "SELECT ?,ord,name,?,-1,config FROM templates WHERE ntid=?", (new_id, now, source),
+        )
+        package.note_ids[str(new_id)] = package.note_ids.pop(item.id, [])
+        package.note_tags[str(new_id)] = package.note_tags.pop(item.id, [])
+        item.id = str(new_id)
+    for item in package.note_types:
+        if not item.id.isdigit():
+            raise ValueError(f"저장할 노트 유형의 원본을 찾을 수 없습니다: {item.name}")
+        type_id = int(item.id)
+        original = connection.execute("SELECT name,mtime_secs,config FROM notetypes WHERE id=?", (type_id,)).fetchone()
         if original is None:
-            raise ValueError(f"저장할 노트 유형을 찾을 수 없습니다: {note_type.name}")
-        existing = connection.execute("SELECT ord, name, config FROM fields WHERE ntid=? ORDER BY ord", (type_id,)).fetchall()
-        templates = connection.execute("SELECT name, config FROM templates WHERE ntid=? ORDER BY ord", (type_id,)).fetchall()
-        if (
-            original[0] == note_type.name
-            and _decode_protobuf_text(_protobuf_parts(original[1]), 3) == note_type.css
-            and [name for _, name, _ in existing] == [item.name for item in note_type.fields]
-            and len(templates) == len(note_type.templates)
-            and all(
-                name == item.name and _decode_protobuf_text(parts, 1) == item.front and _decode_protobuf_text(parts, 2) == item.back
-                for (name, config), item in zip(templates, note_type.templates)
-                for parts in [_protobuf_parts(config)]
-            )
-        ):
-            _sync_note_rows(connection, package, note_type, type_id)
-            continue
-        existing_by_name = {name: config for _ord, name, config in existing}
-        connection.execute("DELETE FROM fields WHERE ntid=?", (type_id,))
-        for index, field in enumerate(note_type.fields):
-            config = existing_by_name.get(field.name, b"")
-            connection.execute("INSERT INTO fields (ntid, ord, name, config) VALUES (?, ?, ?, ?)", (type_id, index, field.name, config))
-        stored_template_count = len(templates)
-        for index, template in enumerate(note_type.templates):
-            row = connection.execute("SELECT config FROM templates WHERE ntid=? AND ord=?", (type_id, index)).fetchone()
-            config = _replace_protobuf_text(_replace_protobuf_text(row[0] if row else b"", 1, template.front), 2, template.back)
-            if row:
-                connection.execute("UPDATE templates SET name=?, config=? WHERE ntid=? AND ord=?", (template.name, config, type_id, index))
+            raise ValueError(f"저장할 노트 유형을 찾을 수 없습니다: {item.name}")
+        fields = connection.execute("SELECT ord,name,config FROM fields WHERE ntid=? ORDER BY ord", (type_id,)).fetchall()
+        mapping = _field_mapping([name for _, name, _ in fields], item.fields)
+        updated = [
+            (f.order, f.name, f.config if isinstance(f.config, bytes) else
+             _protobuf_bytes_field(3, b"Arial") + b"\x20\x14\x48" + _encode_varint(uuid4().int >> 65))
+            for f in item.fields
+        ]
+        changed = original[0] != item.name or fields != updated
+        if fields != updated:
+            connection.execute("DELETE FROM fields WHERE ntid=?", (type_id,))
+            connection.executemany("INSERT INTO fields (ntid,ord,name,config) VALUES (?,?,?,?)",
+                                   ((type_id, *row) for row in updated))
+        templates = connection.execute(
+            "SELECT name,mtime_secs,config FROM templates WHERE ntid=? ORDER BY ord", (type_id,),
+        ).fetchall()
+        for i, template in enumerate(item.templates):
+            existing = templates[i] if i < len(templates) else None
+            blob = existing[2] if existing else b"\x40" + _encode_varint(uuid4().int >> 65)
+            parts = _protobuf_parts(blob)
+            for number, text in ((1, template.front), (2, template.back), (3, None), (4, None)):
+                old_text = _decode_protobuf_text(parts, number)
+                if text is None:
+                    text = rewrite_template_fields(old_text, mapping)
+                if text != old_text:
+                    blob = _replace_protobuf_text(blob, number, text)
+            if existing and (existing[0], existing[2]) == (template.name, blob):
+                continue
+            changed = True
+            if existing:
+                connection.execute(
+                    "UPDATE templates SET name=?,config=?,mtime_secs=?,usn=-1 WHERE ntid=? AND ord=?",
+                    (template.name, blob, clock.updated_at(existing[1]), type_id, i),
+                )
             else:
                 connection.execute(
-                    "INSERT INTO templates (ntid, ord, name, mtime_secs, usn, config) VALUES (?, ?, ?, strftime('%s','now'), -1, ?)",
-                    (type_id, index, template.name, config),
+                    "INSERT INTO templates (ntid,ord,name,mtime_secs,usn,config) VALUES (?,?,?,?,-1,?)",
+                    (type_id, i, template.name, now, blob),
                 )
-        if stored_template_count > len(note_type.templates):
-            connection.execute("DELETE FROM templates WHERE ntid=? AND ord>=?", (type_id, len(note_type.templates)))
-        config = _replace_protobuf_text(original[1], 3, note_type.css)
-        if package.card_index.layouts.get(note_type.id) != card_layout(note_type):
-            config = _with_card_requirements(config, note_type)
-        connection.execute("UPDATE notetypes SET name=?, config=?, mtime_secs=strftime('%s','now'), usn=-1 WHERE id=?", (note_type.name, config, type_id))
-        _sync_note_rows(connection, package, note_type, type_id)
+        if len(templates) > len(item.templates):
+            connection.execute("DELETE FROM templates WHERE ntid=? AND ord>=?", (type_id, len(item.templates)))
+            changed = True
+        config = original[2]
+        numbers: dict[int, int] = {}
+        if _decode_protobuf_text(_protobuf_parts(config, numbers), 3) != item.css:
+            config = _replace_protobuf_text(config, 3, item.css)
+        if numbers.get(2, 0) != item.sort_field:
+            config = _replace_protobuf_field(config, 2, 0, b"\x10" + _encode_varint(item.sort_field))
+        if package.card_index.layouts.get(item.id) != card_layout(item):
+            config = _with_card_requirements(config, item)
+        if changed or config != original[2]:
+            connection.execute("UPDATE notetypes SET name=?,config=?,mtime_secs=?,usn=-1 WHERE id=?",
+                               (item.name, config, clock.updated_at(original[1]), type_id))
+        _sync_note_rows(connection, package, item, type_id)
     _purge_removed_note_types_normalized(connection, package)
 
 
@@ -1140,6 +1246,11 @@ def _verify_snapshot(expected: DeckPackage, saved: DeckPackage) -> None:
         raise ValueError("저장 결과의 노트 유형이 작업본과 다릅니다.")
     # The reader orders rows by ID. The working copy instead appends moved rows.
     for item in expected.note_types:
+        actual = by_id[item.id]
+        if (item.name, item.fields, item.sort_field, item.templates, item.css) != (
+            actual.name, actual.fields, actual.sort_field, actual.templates, actual.css
+        ):
+            raise ValueError(f"저장 결과의 필드 또는 디자인이 작업본과 다릅니다: {item.name}")
         ids = expected.note_ids.get(item.id, [])
         rows = dict(zip(ids, item.notes))
         actual_ids = saved.note_ids.get(item.id, [])
@@ -1424,6 +1535,15 @@ def _copy_table_media(
     return index
 
 
+def validate_field_name(name: str) -> str:
+    name = name.strip()
+    if not name:
+        raise ValueError("필드 이름을 입력해 주세요.")
+    if name == "FrontSide" or name[0] in "#^/" or any(c in name for c in ":{}"):
+        raise ValueError("필드 이름에는 FrontSide 또는 :, {, }를 쓸 수 없고 #, ^, /로 시작할 수 없습니다.")
+    return name
+
+
 def create_package_from_table(
     fields: list[str],
     rows: list[list[str]],
@@ -1441,8 +1561,8 @@ def create_package_from_table(
     intentionally used here because it is self-contained and does not need a
     bundled Anki database as a hidden template.
     """
-    clean_fields = [name.strip() for name in fields]
-    if not clean_fields or any(not name for name in clean_fields):
+    clean_fields = [validate_field_name(name) for name in fields]
+    if not clean_fields:
         raise ValueError("모든 필드에 이름을 입력해 주세요.")
     if len({name.casefold() for name in clean_fields}) != len(clean_fields):
         raise ValueError("같은 이름의 필드는 사용할 수 없습니다.")
@@ -1478,23 +1598,32 @@ def create_package_from_table(
     )
     if item.is_cloze and len(templates) != 1:
         raise ValueError("빈칸 채우기 유형은 템플릿을 하나만 사용할 수 있습니다.")
+    if template and len(template.fields) == len(item.fields):
+        source_fields = sorted(template.fields, key=lambda field: field.order)
+        for field, source in zip(item.fields, source_fields, strict=True):
+            field.config = source.config
+        if 0 <= template.sort_field < len(item.fields):
+            item.sort_field = template.sort_field
+    else:
+        item.sort_field = front_field
+    for record in templates:
+        record["id"] = uuid4().int >> 65
     model = {
         "id": model_id,
         "name": template.name if template else note_type_name,
         "type": int(item.is_cloze),
         "mod": now,
         "usn": -1,
-        "sortf": front_field,
+        "sortf": item.sort_field,
         "did": None,
         "tmpls": templates,
-        "flds": [
-            {"name": name, "ord": index, "sticky": False, "rtl": False, "font": "Arial", "size": 20}
-            for index, name in enumerate(clean_fields)
-        ],
+        "flds": [_legacy_field(field) for field in item.fields],
         "css": template.css if template else ".card {\n  font-family: arial;\n  font-size: 20px;\n  line-height: 1.5;\n  text-align: center;\n  color: black;\n  background-color: white;\n}\n",
         "latexPre": "", "latexPost": "", "latexsvg": False,
         "req": compile_rules(item).requirements(),
     }
+    if template and template.original_stock_kind is not None:
+        model["originalStockKind"] = template.original_stock_kind
     deck = {"id": deck_id, "mod": now, "name": deck_name, "usn": -1, "lrnToday": [0, 0], "revToday": [0, 0], "newToday": [0, 0], "timeToday": [0, 0], "collapsed": False, "browserCollapsed": False, "desc": "", "dyn": 0, "conf": 1, "extendNew": 0, "extendRev": 0}
     deck_conf = {"1": {"id": 1, "mod": now, "name": "Default", "usn": -1, "maxTaken": 60, "autoplay": True, "timer": 0, "replayq": True, "new": {"delays": [1, 10], "ints": [1, 4], "initialFactor": 2500, "perDay": 20}, "rev": {"ease4": 1.3, "ivlFct": 1, "maxIvl": 36500, "perDay": 200}, "lapse": {"delays": [10], "leechAction": 1, "leechFails": 8, "minInt": 1, "mult": 0}}}
 
@@ -1513,7 +1642,7 @@ def create_package_from_table(
             for note_id, row in zip(ids, values, strict=True):
                 connection.execute(
                     "INSERT INTO notes VALUES (?, ?, ?, ?, -1, '', ?, ?, ?, 0, '')",
-                    (note_id, uuid4().hex[:10], model_id, now, "\x1f".join(row), *_note_metadata(row, front_field)),
+                    (note_id, uuid4().hex[:10], model_id, now, "\x1f".join(row), *_note_metadata(row, item.sort_field)),
                 )
             create_table_cards(connection, item, ids, deck_id, now)
             connection.commit()
@@ -1732,7 +1861,7 @@ def design_document(note_type: NoteType) -> dict[str, Any]:
     return {
         "format": "anki-helper/design-v1",
         "note_type": note_type.name,
-        "fields": [asdict(field) for field in note_type.fields],
+        "fields": [field.public() for field in note_type.fields],
         "templates": [asdict(template) for template in note_type.templates],
         "css": note_type.css,
     }
@@ -1756,38 +1885,42 @@ class AnkiDesign:
     media: dict[str, bytes]
 
 
+_LEGACY_FIELD = re.compile(r"<%\s*([#^/]?)\s*([^%]+?)\s*%>")
+
+
+def _field_pattern(markup: str) -> re.Pattern:
+    return _LEGACY_FIELD if markup.lstrip().startswith("{{=<% %>=}}") else _TEMPLATE_FIELD
+
+
+def _field_reference(match: re.Match[str]) -> str:
+    return match[2].partition("::")[0].rsplit(":", 1)[-1].strip()
+
+
 def template_field_names(*markups: str) -> list[str]:
     """Field names written in card templates, ignoring Anki's built-in fields."""
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for markup in markups:
-        for match in _TEMPLATE_FIELD.finditer(markup):
-            name = match.group(2).split("::", 1)[0].rsplit(":", 1)[-1].strip()
-            if not name or name in _SPECIAL_TEMPLATE_FIELDS or name in seen:
-                continue
-            seen.add(name)
-            ordered.append(name)
-    return ordered
+    names = dict.fromkeys(
+        _field_reference(match) for markup in markups for match in _field_pattern(markup).finditer(markup)
+    )
+    return [name for name in names if name and name not in _SPECIAL_TEMPLATE_FIELDS]
 
 
-def rewrite_template_fields(markup: str, mapping: dict[str, str]) -> str:
-    """Rename {{field}} tokens. Names absent from mapping stay as written."""
+def rewrite_template_fields(markup: str, mapping: dict[str, str | None]) -> str:
+    """Change only the field suffix, preserving filters, delimiters and spacing."""
+    if not mapping:
+        return markup
 
     def replace(match: re.Match[str]) -> str:
-        marker = match.group(1) or ""
-        body, separator, extra = match.group(2).partition("::")
-        pieces = body.split(":")
-        field = pieces[-1].strip()
-        renamed = mapping.get(field)
-        if not renamed or renamed == field:
-            return match.group(0)
-        pieces[-1] = renamed
-        rewritten = ":".join(pieces)
-        if separator:
-            rewritten += separator + extra
-        return "{{" + marker + rewritten + "}}"
+        field = _field_reference(match)
+        if not field or field not in mapping:
+            return match[0]
+        renamed = mapping[field]
+        if renamed is None:
+            return ""
+        body = match[2].partition("::")[0]
+        start = match.start(2) - match.start() + body.rindex(field)
+        return match[0][:start] + renamed + match[0][start + len(field):]
 
-    return _TEMPLATE_FIELD.sub(replace, markup)
+    return _field_pattern(markup).sub(replace, markup)
 
 
 def note_type_design_media(note_type: NoteType) -> list[str]:
