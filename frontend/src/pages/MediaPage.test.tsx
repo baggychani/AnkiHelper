@@ -16,6 +16,7 @@ vi.mock('../api', () => ({
     media: vi.fn(),
     mediaUrl: vi.fn(),
     mediaHealth: vi.fn(),
+    mediaHistory: vi.fn(),
     renameMedia: vi.fn(),
     deleteMedia: vi.fn(),
     deleteMediaFiles: vi.fn(),
@@ -41,6 +42,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  localStorage.removeItem('ankihelper:media-page-size')
+  sessionStorage.removeItem('ankihelper:media-focus')
   vi.unstubAllGlobals()
   vi.clearAllMocks()
 })
@@ -124,6 +127,38 @@ describe('MediaPage delete confirmation', () => {
     expect(screen.queryByText('answer.mp3')).toBeNull()
   })
 
+  it('미디어 삭제 이력은 입력창과 확인창을 제외하고 단축키와 버튼으로 동작한다', async () => {
+    const user = userEvent.setup()
+    const entry = { token: 'one', count: 2 }
+    const history = { undo: entry, redo: null }
+    const afterUndo = { undo: null, redo: { ...entry, token: 'two' } }
+    const props = { onExport: vi.fn(), onExportSelected: vi.fn(), notify: vi.fn() }
+    vi.mocked(api.media).mockResolvedValueOnce([])
+    vi.mocked(api.mediaHealth).mockResolvedValue(emptyHealth)
+    vi.mocked(api.mediaHistory)
+      .mockResolvedValueOnce({ workspace: { ...fakeWorkspace, media_history: afterUndo }, items })
+      .mockResolvedValueOnce({ workspace: { ...fakeWorkspace, media_history: history }, items: [] })
+    const view = render(<MediaPage {...props} history={history} />)
+    const undo = await screen.findByRole('button', { name: '미디어 삭제 취소' })
+    await user.click(screen.getByLabelText('파일명 검색'))
+    await user.keyboard('{Control>}z{/Control}')
+    expect(api.mediaHistory).not.toHaveBeenCalled()
+    undo.focus()
+    await user.keyboard('{Control>}z{/Control}')
+    await screen.findByText('answer.mp3')
+    expect(api.mediaHistory).toHaveBeenCalledWith('undo', 'one')
+    view.rerender(<MediaPage {...props} history={afterUndo} />)
+    await user.click(screen.getByRole('button', { name: 'answer.mp3 삭제' }))
+    await screen.findByRole('dialog')
+    await user.keyboard('{Control>}y{/Control}')
+    expect(api.mediaHistory).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole('button', { name: '취소' }))
+    await user.click(screen.getByRole('button', { name: '미디어 삭제 다시 실행' }))
+    expect(api.mediaHistory).toHaveBeenLastCalledWith('redo', 'two')
+    expect(screen.queryByText('answer.mp3')).toBeNull()
+    expect(screen.queryByText('notes.pdf')).toBeNull()
+  })
+
   it('warns before a forced delete when the file is still referenced', async () => {
     const user = userEvent.setup()
     vi.mocked(api.mediaHealth).mockResolvedValue({
@@ -196,6 +231,36 @@ describe('MediaPage delete confirmation', () => {
     const dialog = within(await screen.findByRole('dialog', { name: 'answer.mp3 사용처' }))
     expect(dialog.getByText('앞면 사용')).toBeTruthy()
     expect(dialog.getByText('뒷면 미사용')).toBeTruthy()
+  })
+
+  it('pages by number, remembers the page size and opens a linked file on its own page', async () => {
+    const user = userEvent.setup()
+    const many = Array.from({ length: 201 }, (_, i) => ({ ...items[1], name: `file-${i}.pdf`, stored_name: String(i) }))
+    vi.mocked(api.media).mockResolvedValue(many)
+    const open = () => render(<MediaPage onExport={vi.fn()} onExportSelected={vi.fn()} notify={vi.fn()} />)
+    const first = open()
+    const size = await screen.findByLabelText('페이지당 표시 수') as HTMLSelectElement
+    expect(size.value).toBe('80')
+    await user.selectOptions(size, '20')
+    expect(screen.queryByText('file-20.pdf')).toBeNull()
+    const nav = within(screen.getByRole('navigation', { name: '미디어 목록 페이지' }))
+    const list = screen.getByText('file-0.pdf').closest('.overflow-y-auto')!
+    list.scrollTop = 200
+    await user.click(nav.getByRole('button', { name: '5페이지' }))
+    expect(list.scrollTop).toBe(0)
+    expect(screen.getByText('file-80.pdf')).toBeTruthy()
+    expect(nav.getByRole('button', { current: 'page' }).textContent).toBe('5')
+    await user.click(nav.getByRole('button', { name: '11페이지' }))
+    expect(screen.getByText('file-200.pdf')).toBeTruthy()
+    expect((nav.getByRole('button', { name: '다음' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(api.media).toHaveBeenCalledTimes(1)
+    first.unmount()
+
+    sessionStorage.setItem('ankihelper:media-focus', 'file-49.pdf')
+    open()
+    await screen.findByText('file-49.pdf')
+    expect((screen.getByLabelText('페이지당 표시 수') as HTMLSelectElement).value).toBe('20')
+    expect(screen.getByLabelText('3페이지').getAttribute('aria-current')).toBe('page')
   })
 
   it('limits rendered rows while retaining selection across pages and filters', async () => {

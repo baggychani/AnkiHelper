@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -34,6 +34,91 @@ const noop = {
 afterEach(() => {
   cleanup()
   vi.clearAllMocks()
+})
+
+it('필드 미리보기에서도 텍스트와 개별 미디어를 구별하고 클릭한 파일로 이동한다', async () => {
+  const user = userEvent.setup()
+  const navigate = vi.fn()
+  window.addEventListener('ankihelper:navigate', navigate)
+  try {
+    const notes = [['소금', 'salt [sound:word.mp3]<img src="salt.png">'], ['맥주', '[sound:beer.mp3]']]
+    render(<FieldsPage noteType={{ ...noteType, notes }} {...noop} />)
+    const sample = within(screen.getByRole('table'))
+    expect(sample.getByText('salt')).toBeTruthy()
+    expect(sample.queryByText(/\[sound:/)).toBeNull()
+    for (const name of ['word.mp3', 'salt.png', 'beer.mp3']) {
+      await user.click(sample.getByRole('button', { name }))
+      expect(sessionStorage.getItem('ankihelper:media-focus')).toBe(name)
+      expect(navigate).toHaveBeenLastCalledWith(expect.objectContaining({ detail: 'media' }))
+    }
+  } finally {
+    window.removeEventListener('ankihelper:navigate', navigate)
+    sessionStorage.removeItem('ankihelper:media-focus')
+  }
+})
+
+it('필드별로 같은 행에서 이름과 처음 두 노트의 예시를 확인하고 비어 있는 예시는 대시로 표시한다', () => {
+  const { rerender } = render(<FieldsPage noteType={noteType} {...noop} />)
+  const table = within(screen.getByRole('table', { name: '필드 구성' }))
+  expect(table.getAllByRole('columnheader').map(cell => cell.textContent))
+    .toEqual(['순서', '필드 이름', '예시 1', '예시 2', '관리'])
+  const [, first, second] = table.getAllByRole('row')
+  expect(within(first).getByDisplayValue('Front')).toBeTruthy()
+  expect(within(first).getByText('q1')).toBeTruthy()
+  expect(within(first).getByText('q2')).toBeTruthy()
+  expect(within(second).getByDisplayValue('Back')).toBeTruthy()
+  expect(within(second).getByText('a2')).toBeTruthy()
+  rerender(<FieldsPage noteType={{ ...noteType, notes: [['q1', '']] }} {...noop} />)
+  expect(table.getAllByText('—')).toHaveLength(3)
+  rerender(<FieldsPage noteType={{ ...noteType, notes: [] }} {...noop} />)
+  expect(table.getAllByText('—')).toHaveLength(4)
+})
+
+it('다른 행에 놓을 때만 한 번 이동하고 Esc나 표 밖에 놓으면 취소한다', () => {
+  const fields = [...noteType.fields, { order: 2, name: 'Extra' }]
+  render(<FieldsPage noteType={{ ...noteType, fields }} {...noop} />)
+  const grip = screen.getAllByTitle('드래그해서 순서 변경')[0]
+  const hit = vi.fn().mockReturnValue(screen.getByDisplayValue('Extra'))
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: hit })
+  const capture = vi.fn()
+  grip.setPointerCapture = capture
+  const pointer = { pointerId: 7, button: 0 }
+  try {
+    fireEvent.pointerDown(grip, pointer)
+    expect(capture).toHaveBeenCalledWith(7)
+    fireEvent.pointerMove(grip, pointer)
+    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.pointerUp(grip, pointer)
+    hit.mockReturnValueOnce(document.body)
+    fireEvent.pointerDown(grip, pointer)
+    fireEvent.pointerUp(grip, pointer)
+    fireEvent.pointerDown(grip, pointer)
+    fireEvent.pointerMove(grip, pointer)
+    fireEvent.pointerCancel(grip, pointer)
+    fireEvent.pointerUp(grip, pointer)
+    expect(noop.onReorder).not.toHaveBeenCalled()
+    fireEvent.pointerDown(grip, pointer)
+    fireEvent.pointerMove(grip, pointer)
+    expect(noop.onReorder).not.toHaveBeenCalled()
+    fireEvent.pointerUp(grip, pointer)
+    expect(noop.onReorder).toHaveBeenCalledExactlyOnceWith(0, 2)
+  } finally {
+    Reflect.deleteProperty(document, 'elementFromPoint')
+  }
+})
+
+it('필드 이름을 Esc로 취소하고 Enter로 적용하며 키보드로도 순서를 바꿀 수 있다', async () => {
+  const user = userEvent.setup()
+  render(<FieldsPage noteType={noteType} {...noop} />)
+  const field = screen.getByDisplayValue('Front')
+  await user.type(field, ' extra{Escape}')
+  expect(noop.onRename).not.toHaveBeenCalled()
+  expect(screen.getByDisplayValue('Front')).toBeTruthy()
+  await user.type(field, ' side{Enter}')
+  expect(noop.onRename).toHaveBeenCalledExactlyOnceWith(0, 'Front side')
+  screen.getByRole('button', { name: 'Back 위로' }).focus()
+  await user.keyboard('{Enter}')
+  expect(noop.onReorder).toHaveBeenCalledExactlyOnceWith(1, 0)
 })
 
 const occupiedSummary = {
@@ -181,7 +266,7 @@ describe('FieldsPage field editing', () => {
 
     await user.click(screen.getAllByTitle('내용 이동')[0])
     await screen.findByText('‘Front’ 내용을 어디로 옮길까요?')
-    await user.click(screen.getByRole('button', { name: /Back/ }))
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: /Back/ }))
 
     await waitFor(() => expect(onMove).toHaveBeenCalledWith(0, 1, 'all'))
   })

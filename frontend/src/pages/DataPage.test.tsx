@@ -42,6 +42,23 @@ function expectCopy(text: string) {
 }
 
 describe('열 필터', () => {
+  it('열 필터와 편집 도구를 같은 도구 모음에서 사용한다', async () => {
+    const user = userEvent.setup()
+    const onRows = vi.fn().mockResolvedValue(false)
+    render(<DataPage noteType={noteType} onUpdate={vi.fn()} onRows={onRows} onTools={vi.fn()}
+      onPasteRange={vi.fn()} actions={<button>엑셀 반영</button>} />)
+    const toolbar = within(screen.getByRole('toolbar', { name: '카드 데이터 도구' }))
+    for (const name of ['찾기·바꾸기', '엑셀 반영', '새 노트로 붙여넣기']) {
+      expect(toolbar.getByRole('button', { name })).toBeTruthy()
+    }
+    await user.click(toolbar.getByRole('button', { name: '열 필터' }))
+    expect(screen.getByRole('form', { name: '열 필터 추가' })).toBeTruthy()
+    await user.keyboard('{Escape}')
+    await user.click(screen.getByLabelText('노트 2 선택'))
+    await user.click(toolbar.getByRole('button', { name: '복제' }))
+    expect(onRows).toHaveBeenCalledWith({ action: 'duplicate', rows: [1] })
+  })
+
   async function addFilter(user: ReturnType<typeof userEvent.setup>, column: string, operator: string, value?: string) {
     await user.click(screen.getByRole('button', { name: '열 필터' }))
     await user.selectOptions(screen.getByLabelText('필터 열'), column)
@@ -321,10 +338,11 @@ describe('문자별 검색과 강조', () => {
     await user.keyboard('{Control>}f{/Control}')
     expect(document.activeElement).toBe(input)
     await user.type(input, 'aihao')
-    const mode = screen.getByRole('combobox', { name: '검색 방식' })
-    await user.selectOptions(mode, 'plain')
+    const mode = (checked: boolean) => screen.getByRole('switch', { name: '라틴 부호 무시', checked })
+    await user.click(mode(true))
     expect(screen.getByRole('status').textContent).toBe('노트 0 / 3개')
-    await user.selectOptions(mode, 'latin')
+    await user.click(mode(false))
+    expect(mode(true)).toBeTruthy()
     expect(screen.getByText('àihào').tagName).toBe('MARK')
     await user.click(input)
     await user.keyboard('{ArrowDown}')

@@ -6,6 +6,7 @@ import hashlib
 import mimetypes
 import re
 import secrets
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
@@ -19,8 +20,6 @@ from .media import (
     media_health,
     media_items,
     media_references_for,
-    remove_media,
-    remove_media_files,
     rename_media,
 )
 from .models import DeckPackage
@@ -102,6 +101,11 @@ class MediaDeleteRequest(BaseModel):
     expected_names: dict[str, str] | None = None
 
 
+class MediaHistoryRequest(BaseModel):
+    direction: Literal["undo", "redo"]
+    token: str
+
+
 def _current_media_package(state: BackendState) -> DeckPackage:
     package = state.require_package()
     try:
@@ -136,6 +140,7 @@ def add_media(state: Workspace, payload: MediaImportRequest) -> dict:
         added = import_media(package, payload.paths, template_asset=payload.template_asset)
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    state.media_history.redo.clear()
     return {"workspace": state.data(), "items": added}
 
 
@@ -155,6 +160,8 @@ def rename_media_file(state: Workspace, stored_name: str, payload: MediaRenameRe
         item = rename_media(package, stored_name, payload.name)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if old_name != item["name"]:
+        state.media_history.redo.clear()
     return {
         "workspace": state.data(),
         "item": item,
@@ -184,10 +191,7 @@ def delete_media_files(state: Workspace, payload: MediaDeleteRequest) -> dict:
         raise HTTPException(
             status_code=409, detail=f"{preview}{extra}은(는) 카드·디자인에서 사용 중입니다. 강제로 삭제할 수 있습니다."
         )
-    try:
-        remove_media_files(package, list(payload.stored_names))
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    state.media_history.delete(package, names, references)
     return {"workspace": state.data(), "references": references}
 
 
@@ -203,11 +207,18 @@ def delete_media(state: Workspace, stored_name: str, force: bool = False, expect
         raise HTTPException(
             status_code=409, detail=f"이 미디어는 {locations}{extra}에서 사용 중입니다. 강제로 삭제할 수 있습니다."
         )
-    try:
-        remove_media(package, stored_name)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    state.media_history.delete(package, {stored_name: name}, {stored_name: references})
     return {"workspace": state.data(), "references": references}
+
+
+@router.post("/api/media/history")
+def change_media_history(state: Workspace, payload: MediaHistoryRequest) -> dict:
+    package = _current_media_package(state)
+    try:
+        state.media_history.change(package, payload.direction, payload.token)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"workspace": state.data(), "items": media_items(package)}
 
 
 @router.get("/api/media/{stored_name}")

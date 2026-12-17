@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, ArrowRightLeft, ChevronDown, ChevronUp, Music2, Plus, Trash2, Type } from 'lucide-react'
+import { ArrowRight, ArrowRightLeft, Music2, Plus, Type } from 'lucide-react'
 import { api, type Field, type NoteType } from '../api'
 import { Card } from '../components/Card'
 import { Dialog } from '../components/Dialog'
 import { Modal } from '../components/Modal'
+import { FieldTable } from './FieldTable'
 
 export function FieldsPage({ noteType, onRename, onAdd, onDelete, onReorder, onMove, onClone }: {
   noteType?: NoteType
@@ -119,32 +120,10 @@ export function FieldsPage({ noteType, onRename, onAdd, onDelete, onReorder, onM
 
   return <div className="mx-auto max-w-[1420px] space-y-5">
     <Card title="필드 구성">
-      <p className="-mt-2 mb-5 text-sm text-slate-400">이름을 바꾸면 카드 디자인의 필드 참조도 함께 바뀝니다. 위·아래 버튼으로 순서를 바꾸고, 내용이 잘못된 칸에 들어갔다면 이동 버튼으로 텍스트와 미디어를 옮길 수 있습니다.</p>
-      <p className="-mt-2 mb-4 text-sm text-slate-600">필드 수나 순서를 바꾸면 기존 Anki 컬렉션에 다시 가져올 때 충돌할 수 있습니다. 병합해도 기존 순서가 유지될 수 있으니 정렬 기준을 확인하세요.</p>
-      <div className="mb-5 overflow-auto rounded-xl border border-slate-200">
-        <table className="min-w-full text-left text-sm">
-          <thead className="bg-slate-50 text-xs text-slate-400"><tr>{noteType.fields.map((field) => <th key={field.order} className="px-3 py-2 font-semibold">{field.name}</th>)}</tr></thead>
-          <tbody>{noteType.notes.slice(0, 2).map((row, index) => <tr key={index} className="border-t border-slate-100">{noteType.fields.map((field) => <td key={field.order} className="max-w-[180px] truncate px-3 py-2 text-slate-600">{row[field.order] || '—'}</td>)}</tr>)}</tbody>
-        </table>
-      </div>
-      <div className="grid gap-2 md:grid-cols-2">{noteType.fields.map((field, index) => (
-        <div key={`${field.order}-${field.name}`} className="flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2">
-          <div className="flex flex-col">
-            <button title="위로" disabled={index === 0} onClick={() => void onReorder(field.order, field.order - 1)} className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-20"><ChevronUp size={14} /></button>
-            <button title="아래로" disabled={index >= noteType.fields.length - 1} onClick={() => void onReorder(field.order, field.order + 1)} className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-20"><ChevronDown size={14} /></button>
-          </div>
-          <span className="w-7 text-xs font-bold text-slate-400">{String(field.order + 1).padStart(2, '0')}</span>
-          <input aria-label={`${field.order + 1}번 필드 이름`} defaultValue={field.name} onBlur={(event) => {
-            const value = event.currentTarget.value.trim()
-            event.currentTarget.value = field.name
-            if (value && value !== field.name) void onRename(field.order, value)
-          }} className="min-w-0 flex-1 bg-transparent text-sm font-medium focus-visible:outline-indigo-500" />
-          <button title="내용 이동" onClick={() => void openMove(field)} className="rounded-lg p-2 text-indigo-600 hover:bg-indigo-50"><ArrowRightLeft size={15} /></button>
-          {field.protected
-            ? <span className="text-xs text-slate-600" title="Anki에서 삭제를 제한한 필드입니다">삭제 보호</span>
-            : <button title="필드 삭제" onClick={() => setDeleting(field)} disabled={noteType.fields.length <= 1} className="rounded-lg p-2 text-rose-500 hover:bg-rose-50 disabled:opacity-25"><Trash2 size={15} /></button>}
-        </div>
-      ))}</div>
+      <p className="-mt-2 mb-2 text-sm leading-6 text-slate-600">왼쪽 손잡이를 끌거나 화살표를 눌러 필드 순서를 바꾸세요. 이름을 수정하면 카드 디자인의 필드 참조도 함께 바뀝니다.</p>
+      <p className="mb-4 text-sm leading-6 text-slate-500">필드 수나 순서를 바꾸면 기존 Anki 컬렉션에 다시 가져올 때 충돌할 수 있습니다. 병합해도 기존 순서가 유지될 수 있으니 정렬 기준을 확인하세요.</p>
+      <FieldTable key={noteType.id} noteType={noteType} onRename={onRename} onReorder={onReorder}
+        onMove={openMove} onDelete={setDeleting} />
       <form className="mt-4 flex gap-2" onSubmit={async (event) => { event.preventDefault(); if (newName.trim()) { await onAdd(newName.trim()); setNewName('') } }}>
         <input value={newName} onChange={(event) => setNewName(event.target.value)} placeholder="새 필드 이름" className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-indigo-300" />
         <button className="inline-flex items-center gap-2 rounded-xl bg-[#151d31] px-4 text-sm font-semibold text-white"><Plus size={15} />필드 추가</button>

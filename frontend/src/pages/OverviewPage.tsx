@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, ArrowRightLeft, BookOpen, Braces, Layers3, ListChecks, Music2, Table2, Trash2 } from 'lucide-react'
+import { ArrowRight, ArrowRightLeft, Braces, ListChecks, Music2, Table2, Trash2 } from 'lucide-react'
 import type { Field, NoteType, Workspace } from '../api'
+import cardsIcon from '../assets/overview/cards.png'
+import mediaIcon from '../assets/overview/media.png'
+import notebookIcon from '../assets/overview/notebook.png'
 import { Card } from '../components/Card'
 import { Dialog } from '../components/Dialog'
 import { Modal } from '../components/Modal'
@@ -119,12 +122,12 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
   const destAnchors = movingTo?.fields.map((_, index) => 28 + index * 56 + 20) ?? []
 
   return <div className="mx-auto max-w-[1420px] space-y-4 lg:space-y-5">
-    <section className="rounded-[20px] bg-[#151d31] px-5 py-5 text-white lg:rounded-[26px] lg:px-8 lg:py-7"><div className="flex flex-wrap items-end justify-between gap-3"><div className="min-w-0"><div className="mb-2 flex items-center gap-2 truncate text-[11px] text-indigo-200 lg:mb-3"><BookOpen size={14} className="shrink-0" />{workspace.source_name}</div><h2 className="truncate text-xl font-semibold lg:text-2xl">{selected?.name}</h2></div><span className="rounded-full bg-white/10 px-3 py-1.5 text-xs text-slate-300">원본은 저장할 때 자동 백업됩니다</span></div></section>
+    <section className="rounded-[20px] bg-[#151d31] px-5 py-5 text-white lg:rounded-[26px] lg:px-8 lg:py-7"><div className="flex flex-wrap items-end justify-between gap-3"><div className="min-w-0"><div className="mb-2 truncate text-[11px] text-indigo-200 lg:mb-3">{workspace.source_name}</div><h2 className="truncate text-xl font-semibold lg:text-2xl">{selected?.name}</h2></div><span className="rounded-full bg-white/10 px-3 py-1.5 text-xs text-slate-300">원본은 저장할 때 자동 백업됩니다</span></div></section>
     <section className={`grid grid-cols-1 gap-3 lg:gap-4 ${selected?.card_count != null ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3'}`}>
-      <Stat label="노트" value={selected?.notes.length ?? 0} icon={BookOpen} linkLabel="노트 편집" onNavigate={() => onPage('data')} />
-      {selected?.card_count != null && <Stat label="저장 후 예상 카드" value={selected.card_count} icon={Layers3} linkLabel="카드 미리보기" onNavigate={() => onPage('preview')} />}
+      <Stat label="노트" value={selected?.notes.length ?? 0} icon={notebookIcon} linkLabel="노트 편집" onNavigate={() => onPage('data')} />
+      {selected?.card_count != null && <Stat label="저장 후 예상 카드" value={selected.card_count} icon={cardsIcon} linkLabel="카드 미리보기" onNavigate={() => onPage('preview')} />}
       <FieldSummary fields={selected?.fields ?? []} />
-      <Stat label="미디어" value={workspace.media_count} icon={Music2} linkLabel="미디어 관리" onNavigate={() => onPage('media')} />
+      <Stat label="미디어" value={workspace.media_count} icon={mediaIcon} iconSize={44} linkLabel="미디어 관리" onNavigate={() => onPage('media')} />
     </section>
     {!!selected?.blank_card_count && <p className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-950">
       빈 카드가 {selected.blank_card_count.toLocaleString()}개 있습니다. 필드 내용이 바뀌어 카드가 비어도 자동으로 삭제되지 않으며 기존 학습 기록도 유지됩니다.
@@ -247,7 +250,27 @@ export function OverviewPage({ workspace, selected, onPage, onSelect, onDeleteNo
     )}
   </div>
 }
-function Stat({ label, value, icon: Icon, linkLabel, onNavigate }: { label: string; value: number; icon: typeof BookOpen; linkLabel: string; onNavigate: () => void }) { return <div className="flex h-full flex-col rounded-[18px] border border-slate-200/70 bg-white p-4 shadow-card lg:rounded-[20px] lg:p-5"><div className="flex items-center justify-between"><div><p className="text-xs font-semibold text-slate-400">{label}</p><p className="mt-2 text-2xl font-semibold lg:text-3xl">{value.toLocaleString()}</p></div><span className="grid h-10 w-10 place-items-center rounded-xl bg-indigo-100 text-indigo-600"><Icon size={19} /></span></div><button onClick={onNavigate} className="mt-auto inline-flex items-center gap-1 pt-3 text-xs font-semibold text-indigo-600">{linkLabel}<ArrowRight size={13} /></button></div> }
+
+function Stat({ label, value, icon, iconSize = 48, linkLabel, onNavigate }: {
+  label: string
+  value: number
+  icon: string
+  iconSize?: number
+  linkLabel: string
+  onNavigate: () => void
+}) {
+  return <div className="flex h-full flex-col rounded-[18px] border border-slate-200/70 bg-white p-4 shadow-card lg:rounded-[20px] lg:p-5">
+    <div className="flex items-center justify-between gap-2">
+      <div>
+        <p className="text-xs font-semibold text-slate-400">{label}</p>
+        <p className="mt-2 text-2xl font-semibold lg:text-3xl">{value.toLocaleString()}</p>
+      </div>
+      <img src={icon} alt="" width={iconSize} height={iconSize} draggable={false} className="shrink-0" />
+    </div>
+    <button onClick={onNavigate} className="mt-auto inline-flex items-center gap-1 pt-3 text-xs font-semibold text-indigo-600">{linkLabel}<ArrowRight size={13} /></button>
+  </div>
+}
+
 function FieldSummary({ fields }: { fields: Field[] }) { const shown = fields.slice(0, 4); return <div className="flex h-full flex-col rounded-[20px] border border-slate-200/70 bg-white p-5 shadow-card"><p className="text-xs font-semibold text-slate-400">필드 목록</p><div className="mt-3 flex flex-wrap gap-1.5">{shown.map((field) => <span key={field.order} title={field.name} className="max-w-[120px] truncate rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs text-slate-600">{field.name}</span>)}{fields.length > shown.length && <span className="rounded-lg bg-indigo-50 px-2.5 py-1.5 text-xs text-indigo-600">외 {fields.length - shown.length}개</span>}</div><button onClick={() => window.dispatchEvent(new CustomEvent('ankihelper:navigate', { detail: 'fields' }))} className="mt-auto inline-flex items-center gap-1 pt-3 text-xs font-semibold text-indigo-600">필드 관리에서 전체 보기<ArrowRight size={13} /></button></div> }
 function Quick({ label, icon: Icon, onClick }: { label: string; icon: typeof Table2; onClick: () => void }) { const descriptions: Record<string, string> = { '카드 데이터': '불러온 필드와 노트를 확인합니다', '필드 관리': '필드 이름과 구성을 편집합니다', '미디어 관리': '음성과 이미지를 확인하고 저장합니다', '카드 디자인': 'HTML과 CSS 템플릿을 편집합니다' }; return <button onClick={onClick} className="flex w-full items-center gap-3 rounded-xl bg-slate-50 p-3 text-left hover:bg-indigo-50"><span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-white text-slate-600 shadow-sm"><Icon size={17} /></span><span><b className="block text-sm text-slate-700">{label}</b><small className="mt-0.5 block text-xs text-slate-400">{descriptions[label]}</small></span><ArrowRight className="ml-auto text-slate-300" size={15} /></button> }
 

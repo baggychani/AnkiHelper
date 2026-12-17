@@ -18,7 +18,10 @@
 | 열별 치환, 덱 이동과 태그 편집 | [api_bulk.py](../src/anki_helper/api_bulk.py) | [bulk_edit.py](../src/anki_helper/bulk_edit.py), [organization.py](../src/anki_helper/organization.py), [deck_writer.py](../src/anki_helper/deck_writer.py), [card_sync.py](../src/anki_helper/card_sync.py) |
 | 필드·셀·노트 유형 편집 | [api_notes.py](../src/anki_helper/api_notes.py) | [note_editing.py](../src/anki_helper/note_editing.py), [templates.py](../src/anki_helper/templates.py) |
 | 카드 미리보기와 디자인 파일 | [api_design.py](../src/anki_helper/api_design.py) | [preview.py](../src/anki_helper/preview.py), [templates.py](../src/anki_helper/templates.py), [design.py](../src/anki_helper/design.py) |
-| 미디어 관리와 구간 재생 | [api_media.py](../src/anki_helper/api_media.py) | [media.py](../src/anki_helper/media.py), [media_references.py](../src/anki_helper/media_references.py) |
+| 미디어 관리와 삭제 이력, 구간 재생 | [api_media.py](../src/anki_helper/api_media.py) | [media.py](../src/anki_helper/media.py), [media_history.py](../src/anki_helper/media_history.py), [media_references.py](../src/anki_helper/media_references.py) |
+| 중복 비교·합치기와 데이터 정리 | [api_cleanup.py](../src/anki_helper/api_cleanup.py) | [cleanup.py](../src/anki_helper/cleanup.py) |
+| 미디어 검사·중복 통합·일괄 변경 | [api_library.py](../src/anki_helper/api_library.py) | [library.py](../src/anki_helper/library.py) |
+| 폴더 및 Azure 음성 연결 | [api_attachments.py](../src/anki_helper/api_attachments.py), [api_speech.py](../src/anki_helper/api_speech.py) | [attachments.py](../src/anki_helper/attachments.py), [azure_speech.py](../src/anki_helper/azure_speech.py), [speech_files.py](../src/anki_helper/speech_files.py) |
 
 공통 자료형은 [models.py](../src/anki_helper/models.py)에 있다. [card_generation.py](../src/anki_helper/card_generation.py)는 카드 생성 조건을 판정하고 [card_sync.py](../src/anki_helper/card_sync.py)는 기존 카드와 학습 기록을 연결한다. 구체적인 처리 기준은 [카드 생성과 학습 기록 보호](card-generation.md)에 정리했다.
 

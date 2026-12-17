@@ -154,6 +154,7 @@ def import_ankidesign(state: Workspace, note_type_id: str, payload: AnkiDesignAp
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     recovery = package.recovery_path if package.recovery_path != previous else None
+    state.media_history.redo.clear()
     return state.data(recovery_path=recovery) or {}
 
 

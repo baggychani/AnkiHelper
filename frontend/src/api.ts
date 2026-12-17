@@ -28,6 +28,7 @@ export type MediaHealth = {
 }
 export type Workspace = {
   bulk_history?: { undo: boolean; redo: boolean }
+  media_history?: Record<'undo' | 'redo', { token: string; count: number } | null>
   source: string
   source_name: string
   media_count: number
@@ -92,7 +93,11 @@ export type TablePreview = {
 }
 
 export type PasteInput = { text: string; rows: number[]; column: number; allow_append: boolean }
-export type ToolInput = { kind: 'replace' | 'organize'; rows: number[]; scope: 'selected' | 'filtered' | 'all' }
+export type ToolInput = {
+  kind: 'replace' | 'organize' | 'cleanup' | 'folder' | 'speech'
+  rows: number[]
+  scope: 'selected' | 'filtered' | 'all'
+}
 export type MatchMode = 'contains' | 'prefix' | 'suffix' | 'exact'
 export type ToolRequest = {
   replace: { rows: number[]; column: number; find: string; replacement: string; mode: MatchMode; case_sensitive: boolean }
@@ -197,7 +202,7 @@ function withAccessToken(url: string): string {
   return `${url}${joiner}access_token=${encodeURIComponent(apiToken)}`
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   await ready()
   const response = await fetch(`${base}${path}`, {
     ...init,
@@ -308,6 +313,10 @@ export const api = {
     request<{ saved_to: string }>('/api/packages/copy', { method: 'POST', body: JSON.stringify({ path }) }),
   media: () => request<MediaItem[]>('/api/media'),
   mediaHealth: () => request<MediaHealth>('/api/media/health'),
+  mediaHistory: (direction: 'undo' | 'redo', token: string) =>
+    request<{ workspace: Workspace; items: MediaItem[] }>('/api/media/history', {
+      method: 'POST', body: JSON.stringify({ direction, token }),
+    }),
   importMedia: (paths: string[], templateAsset = false) => request<{ workspace: Workspace; items: MediaItem[] }>('/api/media/import', { method: 'POST', body: JSON.stringify({ paths, template_asset: templateAsset }) }),
   renameMedia: (storedName: string, name: string, expectedName: string) =>
     request<{ workspace: Workspace; item: MediaItem; old_name: string; new_name: string }>(`/api/media/${encodeURIComponent(storedName)}`, {

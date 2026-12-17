@@ -26,14 +26,14 @@ export function NoteRowActions({ noteType, checked, onRows, onAddOpenChange, bus
   }
 
   return <>
-    <button type="button" className={button} disabled={busy} onClick={() => toggle(true)}>
+    <button type="button" title="노트 추가" disabled={busy} onClick={() => toggle(true)}>
       <Plus aria-hidden size={15} />노트 추가
     </button>
-    <button type="button" className={button} disabled={busy || !checked.size} onClick={() => apply('duplicate')}
+    <button type="button" disabled={busy || !checked.size} onClick={() => apply('duplicate')}
       title="선택한 노트를 학습 기록 없이 새 노트로 복제합니다.">
       <Copy aria-hidden size={15} />복제
     </button>
-    <button type="button" className={button} disabled={busy || !checked.size} onClick={() => apply('delete')}
+    <button type="button" disabled={busy || !checked.size} onClick={() => apply('delete')}
       title="선택한 노트와 연결된 카드를 삭제합니다.">
       <Trash2 aria-hidden size={15} />삭제
     </button>

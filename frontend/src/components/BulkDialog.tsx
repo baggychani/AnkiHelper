@@ -143,7 +143,7 @@ function Mapping({ setup, noteType, onChange, onSheet }: {
 const filters = { all: '전체', add: '추가', update: '수정', same: '변경 없음', skip: '건너뜀' }
 const pageSize = 25
 
-function Changes({ preview, tool }: { preview: BulkPreview; tool: boolean }) {
+export function Changes({ preview, tool }: { preview: BulkPreview; tool: boolean }) {
   const [filter, setFilter] = useState<keyof typeof filters>(tool && preview.updated ? 'update' : 'all')
   const [page, setPage] = useState(0)
   const counts = { all: preview.total, add: preview.added, update: preview.updated, same: preview.unchanged, skip: preview.skipped }

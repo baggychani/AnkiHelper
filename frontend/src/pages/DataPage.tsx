@@ -1,7 +1,9 @@
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
-import { ArrowRight, ClipboardPlus, Image, Music2, Pencil, Search, X } from 'lucide-react'
+import { ClipboardPlus, ListFilter, Pencil, Search, X } from 'lucide-react'
 import type { NoteType, PasteInput, RowInput, ToolInput } from '../api'
 import { createCellEdits, type CellEdits } from '../cellEdits'
+import { MediaChip } from '../components/MediaChip'
+import { splitCellContent } from './cellContent'
 import { cellRange, copyRange, pasteRows, type Cell } from './dataClipboard'
 import { createRowSearch, matchRanges, normalizeSearch, type DataSearch, type SearchMode } from './dataSearch'
 import { FilterControls, type ColumnFilter } from './FilterControls'
@@ -21,22 +23,6 @@ function highlightText(text: string, search: DataSearch): ReactNode {
   })
   if (cursor < text.length) nodes.push(text.slice(cursor))
   return nodes
-}
-
-function splitCellContent(value: string) {
-  const mediaMatches = [...value.matchAll(/\[sound:([^\]]+)\]|<(img|audio|video)\b[^>]*\bsrc=["']([^"']+)["'][^>]*>(?:[\s\S]*?<\/\2>)?/gi)]
-  const media = mediaMatches.map((match) => {
-    const filename = match[1] ?? match[3]?.split(/[\\/]/).pop() ?? ''
-    return { filename, isSound: Boolean(match[1]) || match[2] !== 'img' }
-  }).filter((item) => item.filename)
-  const text = value
-    .replace(/\[sound:[^\]]+\]/gi, ' ')
-    .replace(/<img\b[^>]*>/gi, ' ')
-    .replace(/<(audio|video)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/[ \t]{2,}/g, ' ')
-    .trim()
-  return { text, media, filename: media[0]?.filename, isSound: media[0]?.isSound ?? false }
 }
 
 type DataPageProps = RowActionsProps & {
@@ -90,6 +76,9 @@ function DataGrid({ noteType, edits: sharedEdits, onUpdate, onPasteRange, onRows
   onTools, busy, actions }: DataPageProps & { noteType: NoteType }) {
   const [query, setQuery] = useState('')
   const searchRef = useRef<HTMLInputElement>(null)
+  const [panel, setPanel] = useState<'append' | 'filter' | null>(null)
+  const filterTrigger = useRef<HTMLButtonElement>(null)
+  const pasteTrigger = useRef<HTMLButtonElement>(null)
   const tableRef = useRef<HTMLDivElement>(null)
   const [edits] = useState(() => sharedEdits ?? createCellEdits())
   const columns = useMemo(() => {
@@ -166,6 +155,7 @@ function DataGrid({ noteType, edits: sharedEdits, onUpdate, onPasteRange, onRows
   const start = anchor?.rows === visibleRows ? anchor : null
   const selection = start ? cellRange(start, cursor) : null
   const changeQuery = (next: string) => {
+    if (panel === 'append') setPanel(null)
     setQuery(next)
     setAnchor(null)
     setActive({ row: 0, column: 0 })
@@ -252,7 +242,7 @@ function DataGrid({ noteType, edits: sharedEdits, onUpdate, onPasteRange, onRows
   const allChecked = visibleRows.length > 0 && checked.size === visibleRows.length
   const details = visibleRows.length ? noteDetails(noteType, visibleRows[focused]) : ''
   return <section className="mx-auto grid h-full min-h-0 w-full min-w-0 max-w-[1420px] flex-1 grid-rows-[auto_minmax(0,1fr)] overflow-hidden rounded-[18px] border border-slate-200/70 bg-white shadow-card lg:rounded-[22px]">
-    <div className="flex min-w-0 flex-wrap items-center gap-3 border-b border-slate-100 px-4 py-3.5 lg:px-5 lg:py-4">
+    <div className="data-heading flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2.5 border-b border-slate-100 px-4 py-3 lg:px-5">
       <h2 className="text-lg font-semibold">카드 데이터</h2>
       <div className="relative min-w-36 max-w-80 flex-1">
         <Search aria-hidden className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={15} />
@@ -279,36 +269,50 @@ function DataGrid({ noteType, edits: sharedEdits, onUpdate, onPasteRange, onRows
         />
         {query && <button type="button" aria-label="검색어 지우기" onClick={() => { changeQuery(''); searchRef.current?.focus() }} className="absolute right-2 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded-md text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"><X size={14} /></button>}
       </div>
-      <select aria-label="검색 방식" value={mode} onChange={(event) => setMode(event.target.value as SearchMode)}
-        title="라틴 부호 무시를 선택하면 병음 성조와 악센트를 생략해도 찾을 수 있습니다."
-        className="h-10 rounded-xl border border-slate-200 bg-slate-50 px-2 text-sm text-slate-700 focus-visible:outline-indigo-600">
-        <option value="latin">라틴 부호 무시</option>
-        <option value="plain">일반</option>
-      </select>
-      <span role="status" className="ml-auto rounded-full bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700">
-        {filtered
-          ? `노트 ${visibleRows.length.toLocaleString()} / ${noteType.notes.length.toLocaleString()}개`
-          : `노트 ${noteType.notes.length.toLocaleString()}개${noteType.card_count == null ? '' : ` · 카드 ${noteType.card_count.toLocaleString()}개`}`}
-      </span>
-      <FilterControls noteType={noteType} filters={filters} onChange={next => {
-        setFilters(next)
-        setAnchor(null)
-        setActive({ row: 0, column: 0 })
-      }} />
-      {(actions || onPasteRange || onRows || onTools) && <div className="flex w-full flex-wrap items-center gap-2">
-        {onRows && <NoteRowActions noteType={noteType} checked={checked} onRows={applyRows} onAddOpenChange={onAddOpenChange} busy={busy} />}
-        {onTools && <NoteTools noteType={noteType} rows={toolRows} scope={checked.size ? 'selected' : filtered ? 'filtered' : 'all'}
-          busy={busy} onTools={onTools} />}
-        {actions}
-        {onPasteRange && !filtered && <AppendNotes onPasteRange={onPasteRange} />}
-        <span className="min-w-0 grow basis-64 truncate text-right text-xs text-slate-600" aria-live="polite" title={details || undefined}>
+      <button type="button" role="switch" aria-checked={mode === 'latin'} aria-label="라틴 부호 무시"
+        onClick={() => setMode(mode === 'latin' ? 'plain' : 'latin')}
+        title="켜면 병음 성조와 라틴 문자 악센트를 생략해도 찾을 수 있습니다."
+        className="group inline-flex h-9 shrink-0 items-center gap-2 rounded-lg px-1 text-sm text-slate-700">
+        <span aria-hidden className="flex h-[18px] w-8 items-center rounded-full bg-slate-300 p-[3px] transition-colors group-aria-checked:bg-indigo-600">
+          <span className="size-3 rounded-full bg-white shadow-sm transition-transform group-aria-checked:translate-x-[14px] motion-reduce:transition-none" />
+        </span>
+        라틴 부호 무시
+      </button>
+      {(actions || onPasteRange || onRows || onTools) && <span className="ml-auto min-w-0 flex-1 truncate text-right text-xs text-slate-600" aria-live="polite" title={details || undefined}>
           {checked.size > 0
             ? <>노트 {checked.size.toLocaleString()}개 선택 · <button type="button" className="underline" onClick={clearChecks}>선택 해제</button></>
             : selection
               ? `${selection.bottom - selection.top + 1}행 × ${selection.right - selection.left + 1}열 선택 · Ctrl+C 복사 · Ctrl+V 붙여넣기`
               : details || 'Shift + 클릭으로 범위 선택 · Ctrl+C 복사 · Ctrl+V 붙여넣기'}
-        </span>
-      </div>}
+      </span>}
+      <span role="status" className="shrink-0 rounded-full bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700">
+        {filtered
+          ? `노트 ${visibleRows.length.toLocaleString()} / ${noteType.notes.length.toLocaleString()}개`
+          : `노트 ${noteType.notes.length.toLocaleString()}개${noteType.card_count == null ? '' : ` · 카드 ${noteType.card_count.toLocaleString()}개`}`}
+      </span>
+      <div role="toolbar" aria-label="카드 데이터 도구" className="data-toolbar" onKeyDown={navigateTools}>
+        {onRows && <NoteRowActions noteType={noteType} checked={checked} onRows={applyRows} onAddOpenChange={onAddOpenChange} busy={busy} />}
+        {onPasteRange && !filtered && <button type="button" ref={pasteTrigger} title="새 노트로 붙여넣기"
+          aria-expanded={panel === 'append'} onClick={() => setPanel(panel === 'append' ? null : 'append')}>
+          <ClipboardPlus aria-hidden size={17} />새 노트로 붙여넣기
+        </button>}
+        <button type="button" ref={filterTrigger} data-section data-active={filters.length > 0} title="열 필터"
+          aria-expanded={panel === 'filter'} onClick={() => setPanel(panel === 'filter' ? null : 'filter')}>
+          <ListFilter aria-hidden size={17} />열 필터
+        </button>
+        {onTools && <NoteTools noteType={noteType} rows={toolRows} scope={checked.size ? 'selected' : filtered ? 'filtered' : 'all'}
+          busy={busy} onTools={onTools} />}
+        {actions}
+      </div>
+      <FilterControls noteType={noteType} filters={filters} open={panel === 'filter'}
+        onClose={() => { setPanel(null); filterTrigger.current?.focus() }}
+        onChange={next => {
+          setFilters(next)
+          setAnchor(null)
+          setActive({ row: 0, column: 0 })
+        }} />
+      {onPasteRange && !filtered && panel === 'append' && <AppendNotes onPasteRange={onPasteRange}
+        close={() => { setPanel(null); pasteTrigger.current?.focus() }} />}
     </div>
     <p id={helpId} className="sr-only">방향키로 셀 이동, {onRows && 'Ctrl+Space로 노트 선택, '}Shift와 방향키로 범위 선택, Ctrl+C로 복사, Ctrl+V로 붙여넣기, Enter 또는 F2로 편집, Enter로 저장, Shift+Enter로 줄바꿈, Escape로 취소합니다.</p>
     <div ref={tableRef} role="table" aria-label="카드 데이터" aria-describedby={helpId}
@@ -361,7 +365,7 @@ function DataGrid({ noteType, edits: sharedEdits, onUpdate, onPasteRange, onRows
       }}
       className="min-h-0 min-w-0 scroll-pt-12 overflow-auto [overflow-anchor:none]">
       <div role="rowgroup" style={{ minWidth: minimumWidth }}>
-        <div role="row" aria-rowindex={1} className="sticky top-0 z-10 grid border-b border-slate-100 bg-slate-50" style={{ gridTemplateColumns: template }}>
+        <div role="row" aria-rowindex={1} className="sticky top-0 z-10 grid divide-x divide-slate-200/60 border-b border-slate-100 bg-slate-50" style={{ gridTemplateColumns: template }}>
           {onRows && <div role="columnheader" className="sticky left-0 bg-slate-50">
             <label className="grid h-full cursor-pointer place-items-center">
               <input type="checkbox" aria-label={filtered ? '검색 결과 노트 전체 선택' : '노트 전체 선택'}
@@ -380,7 +384,7 @@ function DataGrid({ noteType, edits: sharedEdits, onUpdate, onPasteRange, onRows
             const row = visibleRows[position]
             const info = noteDetails(noteType, row)
             return <div role="row" key={row} aria-rowindex={position + 2} data-position={position}
-              className={`grid border-b border-slate-100 ${checked.has(row) ? 'bg-indigo-50' : 'hover:bg-indigo-50/30'} ${offsets ? 'absolute inset-x-0' : ''}`}
+              className={`grid divide-x divide-slate-100 border-b border-slate-100 ${checked.has(row) ? 'bg-indigo-50' : 'hover:bg-indigo-50/30'} ${offsets ? 'absolute inset-x-0' : ''}`}
               style={{ gridTemplateColumns: template, top: offsets?.[position] }}>
               {onRows && <div role="cell" className="sticky left-0 bg-white">
                 <label className="grid h-full cursor-pointer place-items-center" title={[info, 'Shift + 클릭으로 여러 노트 선택'].filter(Boolean).join('\n')}>
@@ -412,35 +416,28 @@ function DataGrid({ noteType, edits: sharedEdits, onUpdate, onPasteRange, onRows
   </section>
 }
 
-function AppendNotes({ onPasteRange }: { onPasteRange: (input: PasteInput) => void }) {
-  const [open, setOpen] = useState(false)
-  const trigger = useRef<HTMLButtonElement>(null)
-  const close = () => {
-    trigger.current?.focus()
-    setOpen(false)
-  }
-  return <>
-    <button type="button" ref={trigger} aria-expanded={open} onClick={() => setOpen(!open)}
-      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-sm text-slate-700 hover:bg-slate-50 focus-visible:outline-indigo-600">
-      <ClipboardPlus aria-hidden size={15} />새 노트로 붙여넣기
-    </button>
-    {open && <textarea autoFocus rows={1} aria-label="표를 새 노트로 붙여넣기" placeholder="여기서 Ctrl+V · Esc로 닫기"
-      className="h-9 w-56 resize-none rounded-lg border border-indigo-300 px-2 py-2 text-sm leading-5 text-slate-700 outline-indigo-600"
-      readOnly onPaste={(event) => {
-        const text = event.clipboardData.getData('text/plain')
-        if (!text) return
-        event.preventDefault()
-        close()
-        onPasteRange({ text, rows: [], column: 0, allow_append: true })
-      }} onKeyDown={(event) => { if (event.key === 'Escape') close() }} />}
-  </>
+function navigateTools(event: ReactKeyboardEvent<HTMLDivElement>) {
+  if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+  const tools = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(':scope > button:enabled'))
+  const current = tools.indexOf(event.target as HTMLButtonElement)
+  if (current === -1) return
+  event.preventDefault()
+  if (event.key === 'Home') tools[0].focus()
+  else if (event.key === 'End') tools[tools.length - 1].focus()
+  else tools[(current + (event.key === 'ArrowRight' ? 1 : -1) + tools.length) % tools.length].focus()
 }
 
-function MediaChip({ filename, isSound, search, active }: { filename: string; isSound: boolean; search: DataSearch; active: boolean }) {
-  const MediaIcon = isSound ? Music2 : Image
-  return <button tabIndex={active ? 0 : -1} onClick={() => { sessionStorage.setItem('ankihelper:media-focus', filename); window.dispatchEvent(new CustomEvent('ankihelper:navigate', { detail: 'media' })) }} title="미디어 관리에서 확인" className="inline-flex h-8 max-w-full min-w-0 items-center gap-1.5 rounded-lg bg-violet-50 px-2 text-left text-[11px] font-semibold text-violet-700 hover:bg-violet-100">
-    <MediaIcon size={13} className="shrink-0" /><span className="min-w-0 truncate">{highlightText(filename, search)}</span><ArrowRight size={12} className="shrink-0 opacity-60" />
-  </button>
+function AppendNotes({ onPasteRange, close }: { onPasteRange: (input: PasteInput) => void; close: () => void }) {
+  return <textarea autoFocus rows={1} aria-label="표를 새 노트로 붙여넣기" placeholder="여기서 Ctrl+V · Esc로 닫기"
+    className="h-10 w-full resize-none rounded-lg border border-indigo-300 px-3 py-2 text-sm leading-5 text-slate-700 outline-indigo-600"
+    readOnly onPaste={(event) => {
+      const text = event.clipboardData.getData('text/plain')
+      if (!text) return
+      event.preventDefault()
+      close()
+      onPasteRange({ text, rows: [], column: 0, allow_append: true })
+    }} onKeyDown={(event) => { if (event.key === 'Escape') close() }} />
 }
 
 const DataValue = memo(function DataValue({ edits, row, fieldOrder, fieldName, value = '', search, active, onUpdate }: {
@@ -525,7 +522,9 @@ const DataValue = memo(function DataValue({ edits, row, fieldOrder, fieldName, v
       }
     }} disabled={saving} className="min-h-9 w-full resize-none rounded-lg border border-indigo-300 bg-white px-2.5 py-2 text-sm leading-5 text-slate-700 outline-none ring-2 ring-indigo-100" />
 
-  const chips = media.map((item, index) => <MediaChip key={index} filename={item.filename} isSound={item.isSound} search={search} active={active} />)
+  const chips = media.map((item, index) => <MediaChip key={index} {...item} active={active}>
+    {highlightText(item.filename, search)}
+  </MediaChip>)
   if (media.length && !text) {
     return <div className="flex min-h-9 w-full items-start gap-1">
       <button {...editorButton} aria-label={label} onClick={begin} className="shrink-0 rounded-lg p-2 text-slate-600 hover:bg-indigo-50"><Pencil size={15} /></button>

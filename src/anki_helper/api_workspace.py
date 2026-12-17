@@ -11,8 +11,10 @@ from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
 
+from .attachments import Session
 from .bulk_edit import destination_decks
 from .edit_history import BulkHistory
+from .media_history import MediaHistory
 from .card_sync import plans
 from .models import DeckPackage, NoteType
 from .organization import deck_names
@@ -26,12 +28,15 @@ class BackendState:
     selected_note_type_id: str | None = None
     requires_save_as: bool = False
     bulk: BulkHistory = dataclass_field(default_factory=BulkHistory)
+    media_history: MediaHistory = dataclass_field(default_factory=MediaHistory)
+    attachments: Session = dataclass_field(default_factory=Session)
     preview_token: str = dataclass_field(default_factory=lambda: secrets.token_urlsafe(32))
 
     def activate(self, package: DeckPackage, *, requires_save_as: bool, selected_index: int = 0) -> None:
         """Replace a workspace only after the new package was read or verified."""
         selected = package.note_types[selected_index].id if package.note_types else None
         previous = self.package
+        self.media_history.clear()
         self.package = package
         self.bulk = BulkHistory()
         self.requires_save_as = requires_save_as
@@ -39,9 +44,12 @@ class BackendState:
         self.preview_token = secrets.token_urlsafe(32)
         if previous is not package:
             _cleanup_ephemeral_package(previous)
+            self.attachments.close()
 
     def close(self) -> None:
+        self.media_history.clear()
         _cleanup_ephemeral_package(self.package)
+        self.attachments.close()
         self.package = None
         self.bulk = BulkHistory()
         self.selected_note_type_id = None
@@ -65,6 +73,7 @@ class BackendState:
         selected = next((item for item in package.note_types if item.id == self.selected_note_type_id), None)
         return {
             "bulk_history": self.bulk.status(package, selected) if selected else {},
+            "media_history": self.media_history.status(),
             "source": str(package.source),
             "source_name": package.display_name or package.source.name,
             "media_count": len(package.media),

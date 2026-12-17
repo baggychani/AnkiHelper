@@ -137,14 +137,24 @@ def _safe_media_name(name: str) -> str:
 
 
 def _unique_media_name(name: str, used: set[str]) -> str:
-    used_casefolded = {item.casefold() for item in used}
+    return _unused_media_name(name, {item.casefold() for item in used})
+
+
+def _unused_media_name(name: str, used_casefolded: set[str]) -> str:
     if name.casefold() not in used_casefolded:
         return name
     stem, suffix = Path(name).stem, Path(name).suffix
     counter = 2
-    while f"{stem}-{counter}{suffix}".casefold() in used_casefolded:
+    while True:
+        ending = f"-{counter}{suffix}"
+        while stem and len((stem + ending).encode("utf-8")) > MAX_MEDIA_FILENAME_BYTES:
+            stem = stem[:-1]
+        if not stem:
+            raise ValueError("파일 이름에 중복 번호를 붙일 수 없습니다.")
+        candidate = stem + ending
+        if candidate.casefold() not in used_casefolded:
+            return candidate
         counter += 1
-    return f"{stem}-{counter}{suffix}"
 
 
 def _exportable_media_items(
@@ -180,8 +190,28 @@ def _exportable_media_items(
 
 
 def _next_media_stored_name(package: DeckPackage) -> str:
-    numeric_names = [int(name) for name in package.media.keys() | package.archive_entries if name.isdigit()]
+    reserved = package.media.keys() | package.archive_entries | package.removed_media
+    numeric_names = [int(name) for name in reserved if name.isdigit()]
     return str(max(numeric_names, default=-1) + 1)
+
+
+def _import_references(package: DeckPackage, names: set[str]) -> set[str]:
+    """Resolve both possible spellings in a single pass over the deck for the whole batch."""
+    references = _design_reference_names(package)
+    candidates = {name for name in names if not name.startswith("_") and name not in references}
+    if not candidates:
+        return references
+    candidates.update({"_" + name for name in candidates})
+    for note_type in package.note_types:
+        for row in note_type.notes:
+            for value in row:
+                if "[" not in value and "<" not in value and "(" not in value and "@" not in value:
+                    continue
+                for raw, _dynamic in _markup_media_values(value):
+                    filename = media_reference_filename(raw)
+                    if filename in candidates:
+                        references.add(filename)
+    return references
 
 
 def import_media(
@@ -189,23 +219,28 @@ def import_media(
 ) -> list[dict[str, Any]]:
     """Stage local files so the next APKG save embeds them as Anki media."""
     staged: list[tuple[str, str, Path]] = []
-    used_names = set(package.media.values())
-    design_references = _design_reference_names(package)
+    used_names = {name.casefold() for name in package.media.values()}
+    sources: list[tuple[Path, str]] = []
+    for raw_path in paths:
+        source = Path(raw_path)
+        if not source.is_file():
+            raise ValueError(f"미디어 파일을 찾을 수 없습니다: {source.name or source}")
+        sources.append((source, _safe_media_name(source.name)))
+    names = {name for _, name in sources}
+    references = set() if template_asset else _import_references(package, names)
+    explicit_names = {name.casefold() for name in names}
     next_stored_name = int(_next_media_stored_name(package))
     try:
-        for raw_path in paths:
-            source = Path(raw_path)
-            if not source.is_file():
-                raise ValueError(f"미디어 파일을 찾을 수 없습니다: {source.name or source}")
-            name = _safe_media_name(source.name)
-            # Anki's font install guide names template fonts `_arial.ttf` so
-            # `Check Media` keeps them and exports include them. An existing
-            # CSS `url()` must keep resolving, so a name the design already
-            # references is left exactly as it is.
-            if template_asset or (_media_type(name) == "font" and name not in design_references):
-                name = "_" + name.lstrip("_")
-            name = _unique_media_name(name, used_names)
-            used_names.add(name)
+        for source, name in sources:
+            if template_asset:
+                name = _safe_media_name("_" + name.lstrip("_"))
+            elif not name.startswith("_") and name not in references:
+                # Exact references and explicitly supplied _files take priority over inference.
+                prefixed = "_" + name
+                if prefixed.casefold() not in explicit_names and (prefixed in references or _media_type(name) == "font"):
+                    name = _safe_media_name(prefixed)
+            name = _unused_media_name(name, used_names)
+            used_names.add(name.casefold())
             temporary = tempfile.NamedTemporaryFile(prefix="anki-helper-media-", suffix=source.suffix, delete=False)
             temporary.close()
             staged_path = Path(temporary.name)

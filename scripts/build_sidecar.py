@@ -24,6 +24,8 @@ def main() -> None:
         "--clean",
         "--onefile",
         "--noconsole",
+        "--collect-data",
+        "anyascii",
         "--name",
         "anki-helper-backend",
         "--paths",

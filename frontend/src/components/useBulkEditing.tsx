@@ -3,6 +3,8 @@ import { open, save } from '@tauri-apps/plugin-dialog'
 import { FileSpreadsheet, FileDown, Redo2, Undo2 } from 'lucide-react'
 import { api, type NoteType, type PasteInput, type ToolInput, type Workspace } from '../api'
 import { BulkDialog, type BulkSource } from './BulkDialog'
+import { CleanupDialog } from './CleanupDialog'
+import { AttachmentDialog } from './AttachmentDialog'
 
 type Options = {
   selected?: NoteType
@@ -15,13 +17,12 @@ type Options = {
   onError: (message: string) => void
 }
 
-const button = 'inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-sm text-slate-700 hover:bg-slate-50 focus-visible:outline-indigo-600 disabled:opacity-40'
-
 export function useBulkEditing({ selected, history, busy, runFileAction, flushEdits, onChange, notify, onError }: Options) {
   const [source, setSource] = useState<BulkSource | null>(null)
+  const [operation, setOperation] = useState<ToolInput | null>(null)
 
   function prepare(task: (type: NoteType) => Promise<void> | void) {
-    if (!selected || source) return Promise.resolve(false)
+    if (!selected || source || operation) return Promise.resolve(false)
     return runFileAction(async () => {
       try {
         if (!await flushEdits()) return false
@@ -54,7 +55,7 @@ export function useBulkEditing({ selected, history, busy, runFileAction, flushEd
   }
 
   useEffect(() => {
-    if (!selected || source || busy || (!history?.undo && !history?.redo)) return
+    if (!selected || source || operation || busy || (!history?.undo && !history?.redo)) return
     const shortcut = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || !(event.ctrlKey || event.metaKey) || event.altKey) return
       if (event.target instanceof Element && event.target.closest('input:not([type="checkbox"]), textarea, [contenteditable], dialog')) return
@@ -70,21 +71,28 @@ export function useBulkEditing({ selected, history, busy, runFileAction, flushEd
   })
 
   const actions = <>
-    <button className={button} disabled={busy} onClick={importTable} title="현재 노트 유형에 XLSX, CSV, TSV, TXT 반영">
+    <button type="button" data-section disabled={busy} onClick={importTable} title="현재 노트 유형에 XLSX, CSV, TSV, TXT 반영">
       <FileSpreadsheet size={15} aria-hidden />엑셀 반영
     </button>
-    <button className={button} disabled={busy} onClick={exportTable} title="GUID와 비교용 원본이 포함된 XLSX 저장">
+    <button type="button" disabled={busy} onClick={exportTable} title="GUID와 비교용 원본이 포함된 XLSX 저장">
       <FileDown size={15} aria-hidden />편집용 엑셀
     </button>
-    <div className="flex gap-1">
-      <button className={button} disabled={busy || !history?.undo} onClick={() => change('undo')}
-        title="노트 편집 실행 취소 (Ctrl+Z)" aria-label="노트 편집 실행 취소"><Undo2 size={16} /></button>
-      <button className={button} disabled={busy || !history?.redo} onClick={() => change('redo')}
-        title="노트 편집 다시 실행 (Ctrl+Shift+Z 또는 Ctrl+Y)" aria-label="노트 편집 다시 실행"><Redo2 size={16} /></button>
-    </div>
+    <button type="button" data-section disabled={busy || !history?.undo} onClick={() => change('undo')}
+      title="노트 편집 실행 취소 (Ctrl+Z)" aria-label="노트 편집 실행 취소"><Undo2 aria-hidden size={16} />실행 취소</button>
+    <button type="button" disabled={busy || !history?.redo} onClick={() => change('redo')}
+      title="노트 편집 다시 실행 (Ctrl+Shift+Z 또는 Ctrl+Y)" aria-label="노트 편집 다시 실행"><Redo2 aria-hidden size={16} />다시 실행</button>
   </>
 
-  const dialog = source && selected && <BulkDialog source={source} noteType={selected}
+  const finishOperation = (next: Workspace) => {
+    onChange(next)
+    setOperation(null)
+    notify('작업본에 반영했습니다. Ctrl+Z로 되돌리거나 Ctrl+S로 저장하세요.')
+  }
+  const dialog = operation && selected
+    ? operation.kind === 'cleanup'
+      ? <CleanupDialog noteType={selected} rows={operation.rows} onCancel={() => setOperation(null)} onChange={finishOperation} />
+      : <AttachmentDialog noteType={selected} tool={operation} onCancel={() => setOperation(null)} onChange={finishOperation} />
+    : source && selected && <BulkDialog source={source} noteType={selected}
     onCancel={() => setSource(null)}
     onApply={async (token) => {
       await runFileAction(async () => {
@@ -96,8 +104,11 @@ export function useBulkEditing({ selected, history, busy, runFileAction, flushEd
     }}
   />
   return {
-    actions, dialog, open: !!source,
+    actions, dialog, open: !!source || !!operation,
     onPasteRange: (paste: PasteInput) => prepare(() => setSource({ paste })),
-    onTools: (tool: ToolInput) => prepare(() => setSource({ tool })),
+    onTools: (tool: ToolInput) => prepare(() => {
+      if (tool.kind === 'replace' || tool.kind === 'organize') setSource({ tool })
+      else setOperation(tool)
+    }),
   }
 }

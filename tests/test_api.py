@@ -328,6 +328,76 @@ class BackendApiTests(unittest.TestCase):
             remaining = client.get("/api/media").json()
             self.assertEqual(["answer.mp3"], [item["name"] for item in remaining])
 
+    def test_media_deletion_undo_redo_restores_archive_and_staged_bytes_together(self) -> None:
+        new = self.root / "word.mp3"
+        new.write_bytes(b"new sound")
+        with TestClient(backend.app) as client, patch.dict(os.environ, {"LOCALAPPDATA": str(self.root)}):
+            self._open_workspace(client)
+            added = client.post("/api/media/import", json={"paths": [str(new)]}).json()["items"][0]
+            new.unlink()
+            key = added["stored_name"]
+            original = next(x for x in client.get("/api/media").json() if x["name"] == "answer.mp3")["stored_name"]
+            staged = backend.app.state.workspace.require_package().pending_media[key]
+            deleted = client.post("/api/media/delete", json={"stored_names": [key, original], "force": True})
+            history = deleted.json()["workspace"]["media_history"]
+            self.assertEqual(2, history["undo"]["count"])
+            self.assertTrue(staged.exists())
+            self.assertEqual([], client.get("/api/media").json())
+            self.assertEqual(404, client.get(f"/api/media/{key}").status_code)
+            undo = {"direction": "undo", "token": history["undo"]["token"]}
+            restored = client.post("/api/media/history", json=undo).json()
+            self.assertEqual(2, len(restored["items"]))
+            self.assertEqual(b"new sound", client.get(f"/api/media/{key}").content)
+            self.assertEqual(self.audio_bytes, client.get(f"/api/media/{original}").content)
+            self.assertEqual(409, client.post("/api/media/history", json=undo).status_code)
+            redo = {"direction": "redo", "token": restored["workspace"]["media_history"]["redo"]["token"]}
+            again = client.post("/api/media/history", json=redo).json()
+            self.assertEqual([], again["items"])
+            undo["token"] = again["workspace"]["media_history"]["undo"]["token"]
+            saved = client.post("/api/packages/save", json={"path": str(self.root / "clean.apkg")})
+            self.assertEqual(200, saved.status_code, saved.text)
+            self.assertFalse(staged.exists())
+            self.assertEqual({"undo": None, "redo": None}, saved.json()["workspace"]["media_history"])
+            self.assertEqual(409, client.post("/api/media/history", json=undo).status_code)
+            self.assertEqual([], client.get("/api/media").json())
+
+    def test_media_undo_reserves_pending_ids_and_never_overwrites_a_reused_name(self) -> None:
+        sound = self.root / "sound.mp3"
+        sound.write_bytes(b"old")
+        with TestClient(backend.app) as client:
+            self._open_workspace(client)
+            key = client.post("/api/media/import", json={"paths": [str(sound)]}).json()["items"][0]["stored_name"]
+            staged = backend.app.state.workspace.require_package().pending_media[key]
+            deleted = client.delete(f"/api/media/{key}").json()
+            undo = {"direction": "undo", "token": deleted["workspace"]["media_history"]["undo"]["token"]}
+            sound.write_bytes(b"different")
+            other = client.post("/api/media/import", json={"paths": [str(sound)]}).json()["items"][0]["stored_name"]
+            self.assertNotEqual(key, other)
+            self.assertEqual(409, client.post("/api/media/history", json=undo).status_code)
+            self.assertEqual(b"different", client.get(f"/api/media/{other}").content)
+            client.patch(f"/api/media/{other}", json={"name": "other.mp3"})
+            self.assertEqual(200, client.post("/api/media/history", json=undo).status_code)
+            self.assertEqual(b"old", client.get(f"/api/media/{key}").content)
+            client.delete(f"/api/media/{key}")
+            self._open_workspace(client)
+            self.assertFalse(staged.exists())
+
+    def test_media_redo_rechecks_new_references_and_preserves_note_edits(self) -> None:
+        with TestClient(backend.app) as client:
+            _, note_type_id = self._open_workspace(client)
+            key = client.get("/api/media").json()[0]["stored_name"]
+            deleted = client.delete(f"/api/media/{key}?force=true").json()
+            undo = {"direction": "undo", "token": deleted["workspace"]["media_history"]["undo"]["token"]}
+            restored = client.post("/api/media/history", json=undo).json()
+            redo = {"direction": "redo", "token": restored["workspace"]["media_history"]["redo"]["token"]}
+            route = f"/api/note-types/{note_type_id}/notes/0/fields/0"
+            client.patch(route, json={"value": "[sound:answer.mp3]"})
+            self.assertEqual(409, client.post("/api/media/history", json=redo).status_code)
+            self.assertEqual(self.audio_bytes, client.get(f"/api/media/{key}").content)
+            workspace = client.get("/api/workspace").json()
+            self.assertEqual("[sound:answer.mp3]", workspace["note_types"][0]["notes"][0][0])
+            self.assertTrue(workspace["bulk_history"]["undo"])
+
     def test_media_bulk_delete_scans_deck_references_once(self) -> None:
         assets = []
         for index in range(4):

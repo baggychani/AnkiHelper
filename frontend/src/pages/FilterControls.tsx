@@ -1,5 +1,5 @@
-import { useId, useMemo, useRef, useState } from 'react'
-import { ListFilter, X } from 'lucide-react'
+import { useId, useMemo, useState } from 'react'
+import { X } from 'lucide-react'
 import type { NoteType } from '../api'
 
 const labels = {
@@ -18,16 +18,16 @@ export type ColumnFilter = {
 
 const control = 'h-9 min-w-0 rounded-lg border border-slate-200 bg-white px-2 text-sm text-slate-800 focus-visible:outline-indigo-600'
 
-export function FilterControls({ noteType, filters, onChange }: {
+export function FilterControls({ noteType, filters, onChange, open, onClose }: {
   noteType: NoteType
   filters: ColumnFilter[]
   onChange: (filters: ColumnFilter[]) => void
+  open: boolean
+  onClose: () => void
 }) {
-  const [open, setOpen] = useState(false)
   const [column, setColumn] = useState<ColumnFilter['column']>(0)
   const [operator, setOperator] = useState<ColumnFilter['operator']>('contains')
   const [value, setValue] = useState('')
-  const trigger = useRef<HTMLButtonElement>(null)
   const listId = useId()
   const options = useMemo(() => {
     if (!open || typeof column === 'number') return []
@@ -41,16 +41,11 @@ export function FilterControls({ noteType, filters, onChange }: {
   }, [options, value])
   const needsValue = operator !== 'empty' && operator !== 'filled'
   const close = () => {
-    setOpen(false)
     setValue('')
-    trigger.current?.focus()
+    onClose()
   }
   const fieldName = (field: ColumnFilter['column']) => field === 'tags' ? '태그' : field === 'row_decks' ? '덱' : noteType.fields[field].name
   return <>
-    <button type="button" ref={trigger} aria-expanded={open} onClick={() => open ? close() : setOpen(true)}
-      className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-200 px-3 text-sm text-slate-700 hover:bg-slate-50 focus-visible:outline-indigo-600">
-      <ListFilter size={16} aria-hidden />열 필터
-    </button>
     {filters.length > 0 && <div className="flex max-h-24 w-full flex-wrap items-center gap-2 overflow-auto text-xs">
       {filters.map(({ column, operator, value }, index) => {
         const name = [fieldName(column), labels[operator], value].filter(Boolean).join(' · ')
