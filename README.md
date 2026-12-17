@@ -240,13 +240,16 @@ git push origin v3.1.2
 ## 구조
 
 ```text
-React UI
-   ↓ HTTP (127.0.0.1:8765)
-Tauri desktop shell
-   ↓
-Python FastAPI APKG engine
+Tauri 데스크톱 앱
+   ├─ React 편집 화면
+   │    ↓ HTTP (127.0.0.1:8765)
+   └─ Python 백엔드
+        ├─ FastAPI 라우터와 작업 공간
+        └─ APKG 편집, SQLite, 표, 미디어, 프로젝트, 미리보기
 ```
 
 백엔드는 외부 네트워크가 아니라 로컬 루프백 주소에서만 실행됩니다. 선택한 APKG와 미디어는 외부 서버로 전송되지 않습니다.
+
+기존 Python 코드는 `anki_helper.anki_package`에서 공개 함수와 자료형을 계속 가져올 수 있습니다. 기능별 코드 위치와 저장 절차, 관련 테스트는 [백엔드 구조와 검증 방법](docs/backend-architecture.md)에서 확인하세요.
 
 © 2026 Bae Gichan
