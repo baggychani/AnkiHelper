@@ -110,7 +110,7 @@ describe('MediaPage delete confirmation', () => {
     render(<MediaPage onExport={vi.fn()} onExportSelected={vi.fn()} notify={vi.fn()} />)
     await screen.findByText('answer.mp3')
 
-    await user.click(screen.getAllByRole('button', { name: '삭제' })[0])
+    await user.click(screen.getByRole('button', { name: 'answer.mp3 삭제' }))
 
     const modalCard = (await screen.findByText("'answer.mp3'을(를) 제거할까요?")).closest('div')
     expect(modalCard).toBeTruthy()
@@ -135,7 +135,7 @@ describe('MediaPage delete confirmation', () => {
     render(<MediaPage onExport={vi.fn()} onExportSelected={vi.fn()} notify={vi.fn()} />)
     await screen.findByText('answer.mp3')
 
-    await user.click(screen.getAllByRole('button', { name: '삭제' })[0])
+    await user.click(screen.getByRole('button', { name: 'answer.mp3 삭제' }))
     await screen.findByText(/카드 1 앞면/)
 
     const modalCard = (await screen.findByText("'answer.mp3'을(를) 제거할까요?")).closest('div')
@@ -153,5 +153,65 @@ describe('MediaPage delete confirmation', () => {
     await user.click(screen.getByRole('button', { name: '선택 항목 삭제' }))
     await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '삭제' }))
     expect(api.deleteMediaFiles).toHaveBeenCalledWith(['0', '1'], false, { 0: 'answer.mp3', 1: 'notes.pdf' })
+  })
+
+  it('releases the selection after cancelling or deleting one selected file', async () => {
+    const user = userEvent.setup()
+    const exportSelection = vi.fn()
+    vi.mocked(api.mediaHealth).mockResolvedValue(emptyHealth)
+    vi.mocked(api.deleteMedia).mockResolvedValue({ workspace: fakeWorkspace })
+    render(<MediaPage onExport={vi.fn()} onExportSelected={exportSelection} notify={vi.fn()} />)
+    const file = await screen.findByRole('checkbox', { name: 'answer.mp3 선택' })
+    file.focus()
+    await user.keyboard(' ')
+    expect((screen.getByRole('checkbox', { name: '전체 선택' }) as HTMLInputElement).indeterminate).toBe(true)
+    await user.click(screen.getByRole('button', { name: '선택 항목 삭제' }))
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '취소' }))
+    await user.click(screen.getByRole('button', { name: '선택 항목 추출' }))
+    expect(exportSelection).toHaveBeenCalledWith(['0'])
+    expect(api.deleteMedia).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '선택 항목 삭제' }))
+    await user.click(within(await screen.findByRole('dialog')).getByRole('button', { name: '삭제' }))
+    await user.click(screen.getByRole('checkbox', { name: 'notes.pdf 선택' }))
+    await user.click(screen.getByRole('button', { name: '선택 항목 추출' }))
+    expect(exportSelection).toHaveBeenLastCalledWith(['1'])
+  })
+
+  it('names controls by file, restores focus on Escape and explains each side without color', async () => {
+    const user = userEvent.setup()
+    vi.mocked(api.mediaHealth).mockResolvedValue({
+      ...emptyHealth,
+      references: { 'answer.mp3': [{ filename: 'answer.mp3', location: '카드 1 앞면', source: 'template', card: '카드 1', side: 'front' }] },
+    })
+    render(<MediaPage onExport={vi.fn()} onExportSelected={vi.fn()} notify={vi.fn()} />)
+    const rename = await screen.findByRole('button', { name: 'answer.mp3 파일명 수정' })
+    rename.focus()
+    await user.keyboard('{Enter}')
+    expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'answer.mp3 새 파일명' }))
+    await user.keyboard('test{Escape}')
+    expect(document.activeElement).toBe(rename)
+    expect(api.renameMedia).not.toHaveBeenCalled()
+    screen.getByRole('button', { name: 'answer.mp3 사용처 보기' }).focus()
+    await user.keyboard('{Enter}')
+    const dialog = within(await screen.findByRole('dialog', { name: 'answer.mp3 사용처' }))
+    expect(dialog.getByText('앞면 사용')).toBeTruthy()
+    expect(dialog.getByText('뒷면 미사용')).toBeTruthy()
+  })
+
+  it('limits rendered rows while retaining selection across pages and filters', async () => {
+    const user = userEvent.setup()
+    const onExportSelected = vi.fn()
+    const many = Array.from({ length: 85 }, (_, i) => ({ ...items[1], name: `file-${i}.pdf`, stored_name: String(i) }))
+    vi.mocked(api.media).mockResolvedValueOnce(many)
+    render(<MediaPage onExport={vi.fn()} onExportSelected={onExportSelected} notify={vi.fn()} />)
+    await screen.findByText('file-0.pdf')
+    expect(screen.queryByText('file-84.pdf')).toBeNull()
+    await user.click(screen.getByRole('checkbox', { name: '전체 선택' }))
+    await user.click(screen.getByRole('button', { name: '다음' }))
+    expect((screen.getByRole('checkbox', { name: 'file-84.pdf 선택' }) as HTMLInputElement).checked).toBe(true)
+    await user.type(screen.getByRole('textbox', { name: '파일명 검색' }), '84')
+    expect(screen.getByText(/숨겨진 선택 84개/)).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: '선택 항목 추출' }))
+    expect(onExportSelected).toHaveBeenCalledWith(many.map((item) => item.stored_name))
   })
 })

@@ -1,5 +1,5 @@
 import { Dialog } from '../components/Dialog'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { writeFile } from '@tauri-apps/plugin-fs'
 import {
@@ -16,6 +16,8 @@ const mediaTypeLabels: Record<MediaItem['type'], string> = {
   other: '기타',
 }
 
+const pageSize = 80
+
 function formatSize(bytes: number) {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`
@@ -29,11 +31,14 @@ export function MediaPage({ onExport, onExportSelected, notify, saving = false }
   notify: (message: string) => void
 }) {
   const [items, setItems] = useState<MediaItem[]>([])
+  const [loading, setLoading] = useState(true)
+  const [page, setPage] = useState(0)
+  const listRef = useRef<HTMLDivElement>(null)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<'all' | MediaItem['type']>('all')
   const [playing, setPlaying] = useState('')
   const [health, setHealth] = useState<MediaHealth | null>(null)
-  const [video, setVideo] = useState<MediaItem | null>(null)
+  const [preview, setPreview] = useState<MediaItem | null>(null)
   const [error, setError] = useState('')
   const [editing, setEditing] = useState('')
   const [renameDraft, setRenameDraft] = useState('')
@@ -70,6 +75,7 @@ export function MediaPage({ onExport, onExportSelected, notify, saving = false }
       if (focusGeneration.current !== generation) return
       const row = document.getElementById(`media-${storedName}`)
       if (!row) return
+      row.querySelector('input')?.focus({ preventScroll: true })
       let finished = false
       const finishHighlight = () => {
         if (finished || focusGeneration.current !== generation) return
@@ -114,16 +120,26 @@ export function MediaPage({ onExport, onExportSelected, notify, saving = false }
     }
   }, [])
 
-  const load = useCallback(async () => {
-    const loaded = await api.media()
-    setItems(loaded)
-    const focus = sessionStorage.getItem('ankihelper:media-focus')
-    if (!focus) return
-    const found = loaded.find((item) => item.name === focus)
-    sessionStorage.removeItem('ankihelper:media-focus')
-    if (found) focusMediaRow(found.stored_name)
+  useEffect(() => {
+    let active = true
+    void api.media().then((loaded) => {
+      if (!active) return
+      setItems(loaded)
+      const focus = sessionStorage.getItem('ankihelper:media-focus')
+      if (!focus) return
+      const index = loaded.findIndex((item) => item.name === focus)
+      sessionStorage.removeItem('ankihelper:media-focus')
+      if (index !== -1) {
+        setPage(Math.floor(index / pageSize))
+        focusMediaRow(loaded[index].stored_name)
+      }
+    }).catch((caught) => {
+      if (active) setError(caught instanceof Error ? caught.message : '미디어 목록을 읽지 못했습니다.')
+    }).finally(() => {
+      if (active) setLoading(false)
+    })
+    return () => { active = false }
   }, [focusMediaRow])
-  useEffect(() => { void load().catch(() => setItems([])) }, [load])
   useEffect(() => () => {
     playbackRequestRef.current += 1
     disposeAudio()
@@ -220,12 +236,16 @@ export function MediaPage({ onExport, onExportSelected, notify, saving = false }
     } catch (caught) { setError(caught instanceof Error ? caught.message : '사용처를 확인하지 못했습니다.') }
     finally { setUsageBusy(false) }
   }
-  const confirmRemove = async (item: MediaItem) => {
+  const confirmRemove = async (targets: MediaItem[]) => {
+    if (!targets.length || bulkBusy || saving || deleteBusy) return
     setError('')
+    setBulkBusy(true)
     try {
       const report = health ?? await api.mediaHealth()
-      setDeleteConfirm({ targets: [item], references: report.references[item.name] ?? [] })
+      const references = targets.flatMap((item) => report.references[item.name] ?? [])
+      setDeleteConfirm({ targets, references })
     } catch (caught) { setError(caught instanceof Error ? caught.message : '사용처를 확인하지 못했습니다.') }
+    finally { setBulkBusy(false) }
   }
   const performDelete = async () => {
     if (!deleteConfirm || deleteBusy || saving) return
@@ -246,11 +266,10 @@ export function MediaPage({ onExport, onExportSelected, notify, saving = false }
       setDeleteConfirm(null)
       window.dispatchEvent(new CustomEvent('ankihelper:media-changed', { detail: { workspace } }))
       if (targets.length > 1) notify(`${targets.length}개 파일을 제거했습니다.`)
-    } catch (caught) { setError(caught instanceof Error ? caught.message : '미디어를 제거하지 못했습니다.') }
-    finally {
-      setDeleteBusy(false)
-      if (targets.length > 1) setBulkBusy(false)
-    }
+    } catch (caught) {
+      setDeleteConfirm(null)
+      setError(caught instanceof Error ? caught.message : '미디어를 제거하지 못했습니다.')
+    } finally { setDeleteBusy(false) }
   }
   const deleteConfirmDescription = (confirmation: { targets: MediaItem[]; references: MediaReference[] }) => {
     const { targets, references } = confirmation
@@ -307,37 +326,32 @@ export function MediaPage({ onExport, onExportSelected, notify, saving = false }
       return next
     })
   }
-  const confirmRemoveSelected = async () => {
-    if (bulkBusy || checked.size === 0) return
-    const targets = items.filter((item) => checked.has(item.stored_name))
-    if (!targets.length) return
-    setError('')
-    setBulkBusy(true)
-    try {
-      const report = health ?? await api.mediaHealth()
-      const references = targets.flatMap((item) => report.references[item.name] ?? [])
-      setDeleteConfirm({ targets, references })
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : '사용처를 확인하지 못했습니다.')
-      setBulkBusy(false)
-    }
-  }
-  const cancelDeleteConfirm = () => {
-    if (deleteBusy) return
-    if ((deleteConfirm?.targets.length ?? 0) > 1) setBulkBusy(false)
-    setDeleteConfirm(null)
-  }
   const exportSelected = () => {
     if (checked.size === 0) return
     onExportSelected([...checked])
   }
-  const visible = items.filter((item) =>
-    (filter === 'all' || item.type === filter)
-    && item.name.toLowerCase().includes(query.toLowerCase()),
-  )
-  const count = (type: MediaItem['type']) => items.filter((item) => item.type === type).length
+  const visible = useMemo(() => {
+    const search = query.toLowerCase()
+    if (!search && filter === 'all') return items
+    return items.filter((item) => (filter === 'all' || item.type === filter) && item.name.toLowerCase().includes(search))
+  }, [items, filter, query])
+  const counts = useMemo(() => {
+    const totals = { audio: 0, image: 0, video: 0, font: 0, other: 0 }
+    for (const item of items) totals[item.type]++
+    return totals
+  }, [items])
+  const count = (type: MediaItem['type']) => counts[type]
+  const pages = Math.ceil(visible.length / pageSize)
+  const current = Math.max(0, Math.min(pages - 1, page))
+  const offset = current * pageSize
+  const changePage = (next: number) => {
+    setPage(next)
+    setHoverPreview(null)
+    if (listRef.current) listRef.current.scrollTop = 0
+  }
   const exportLabel = filter === 'all' ? '전체 추출' : `${mediaTypeLabels[filter]} 추출`
   const chooseFilter = (next: 'all' | MediaItem['type']) => {
+    changePage(0)
     if (next !== 'all' && items.find((item) => item.stored_name === playing)?.type !== next) {
       playbackRequestRef.current += 1
       disposeAudio()
@@ -346,13 +360,19 @@ export function MediaPage({ onExport, onExportSelected, notify, saving = false }
     setFilter(next)
   }
   const icon = (item: MediaItem) => item.type === 'image'
-    ? <img src={api.mediaUrl(item.stored_name, item.name)} alt="" onMouseEnter={() => setHoverPreview(item)} onMouseLeave={() => setHoverPreview((current) => current?.stored_name === item.stored_name ? null : current)} className="h-10 w-10 cursor-zoom-in rounded-lg bg-slate-100 object-cover" />
-    : <span className="grid h-10 w-10 place-items-center rounded-lg bg-violet-100 text-violet-600">{item.type === 'font' ? <Type size={17} /> : item.type === 'video' ? <Play size={17} /> : <Music2 size={17} />}</span>
+    ? <button type="button" aria-label={`${item.name} 이미지 미리보기`} aria-haspopup="dialog"
+        onMouseEnter={() => setHoverPreview(item)} onMouseLeave={() => setHoverPreview(null)}
+        onClick={() => { setHoverPreview(null); setPreview(item) }}>
+        <img src={api.mediaUrl(item.stored_name, item.name)} alt="" loading="lazy" decoding="async" className="h-10 w-10 cursor-zoom-in rounded-lg bg-slate-100 object-cover" />
+      </button>
+    : <span aria-hidden className="grid h-10 w-10 place-items-center rounded-lg bg-violet-100 text-violet-600">{item.type === 'font' ? <Type size={17} /> : item.type === 'video' ? <Play size={17} /> : item.type === 'audio' ? <Music2 size={17} /> : <File size={17} />}</span>
   const copyLabel = (item: MediaItem) => item.type === 'font' ? 'CSS 복사' : item.type === 'other' ? '이름 복사' : '태그 복사'
-  const allVisibleChecked = visible.length > 0 && visible.every((item) => checked.has(item.stored_name))
+  const selectedMatches = useMemo(() => checked.size
+    ? visible.reduce((sum, item) => sum + Number(checked.has(item.stored_name)), 0) : 0, [visible, checked])
+  const allVisibleChecked = visible.length > 0 && selectedMatches === visible.length
 
-  return <fieldset className="contents" disabled={saving} aria-busy={saving}><div className="mx-auto flex h-full min-h-0 max-w-[1420px] flex-col gap-4">
-    <div className="flex shrink-0 flex-wrap items-center gap-x-5 gap-y-2 rounded-2xl border border-slate-200/70 bg-white px-5 py-3 text-xs shadow-card">
+  return <fieldset className="contents [&_button:focus-visible]:outline [&_input:focus-visible]:outline [&_:focus-visible]:outline-2 [&_:focus-visible]:outline-indigo-700 [&_:focus-visible]:outline-offset-2" disabled={saving || loading} aria-busy={saving || loading}><div className="mx-auto flex h-full min-h-0 max-w-[1420px] flex-col gap-4">
+    <div role="group" aria-label="미디어 종류" className="[&_button[aria-pressed=true]]:underline [&_button]:underline-offset-4 flex shrink-0 flex-wrap items-center gap-x-5 gap-y-2 rounded-2xl border border-slate-200/70 bg-white px-5 py-3 text-xs shadow-card">
       <button type="button" aria-pressed={filter === 'all'} onClick={() => chooseFilter('all')} className={`text-sm font-bold transition hover:text-indigo-600 ${filter === 'all' ? 'text-slate-800' : 'text-slate-700'}`}>미디어 {items.length.toLocaleString()}개</button>
       <button type="button" aria-pressed={filter === 'audio'} onClick={() => chooseFilter('audio')} className={`inline-flex items-center gap-1.5 transition hover:text-violet-700 ${filter === 'audio' ? 'font-semibold text-violet-700' : 'text-slate-500'}`}><Music2 size={14} className="text-violet-500" />음성 {count('audio').toLocaleString()}</button>
       <button type="button" aria-pressed={filter === 'image'} onClick={() => chooseFilter('image')} className={`inline-flex items-center gap-1.5 transition hover:text-cyan-700 ${filter === 'image' ? 'font-semibold text-cyan-700' : 'text-slate-500'}`}><Image size={14} className="text-cyan-500" />이미지 {count('image').toLocaleString()}</button>
@@ -365,26 +385,84 @@ export function MediaPage({ onExport, onExportSelected, notify, saving = false }
         <div><h3 className="text-lg font-semibold">미디어 관리</h3><p className="mt-1 text-xs text-slate-400">Anki는 템플릿 폰트·디자인 파일을 <code>_이름</code>으로 넣고 CSS/HTML도 그 이름을 그대로 씁니다. 디자인용 추가와 폰트는 앞에 <code>_</code>를 붙이되, 이미 CSS·템플릿이 쓰고 있는 이름은 그대로 둡니다. CSS 복사 버튼이 그 이름을 넣습니다.</p></div>
         <div className="flex flex-wrap gap-2"><button onClick={() => void addFiles(false)} className="inline-flex h-10 items-center gap-2 rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"><Plus size={15} />파일 추가</button><button onClick={() => void addFiles(true)} className="inline-flex h-10 items-center gap-2 rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"><Palette size={15} />디자인용 추가</button></div>
       </div>
-      <div className="mb-3 flex shrink-0 gap-2"><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="파일명 검색" className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none" /><button onClick={() => void inspect()} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"><ScanSearch size={15} />미디어 검사</button><button onClick={() => onExport(filter === 'all' ? undefined : filter)} className="inline-flex items-center gap-2 rounded-xl bg-[#151d31] px-4 text-sm font-semibold text-white"><Download size={15} />{exportLabel}</button></div>
-      {error && <p className="mb-3 rounded-xl bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">{error}</p>}
-      {visible.length > 0 && <div className="mb-2 flex shrink-0 flex-wrap items-center gap-3 px-1 text-xs text-slate-500">
-        <label className="inline-flex items-center gap-2 font-medium"><input type="checkbox" checked={allVisibleChecked} onChange={() => toggleCheckedAll(visible.map((item) => item.stored_name), allVisibleChecked)} className="h-4 w-4 rounded border-slate-300" />전체 선택</label>
-        {checked.size > 0 && <span className="rounded-full bg-slate-100 px-2.5 py-1 font-semibold text-slate-600">{checked.size}개 선택됨</span>}
+      <div className="mb-3 flex shrink-0 gap-2"><input aria-label="파일명 검색" value={query} onChange={(event) => { changePage(0); setQuery(event.target.value) }} placeholder="파일명 검색" className="min-w-0 flex-1 rounded-xl border border-slate-200 px-3 py-2.5 text-sm" /><button onClick={() => void inspect()} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"><ScanSearch size={15} />미디어 검사</button><button onClick={() => onExport(filter === 'all' ? undefined : filter)} className="inline-flex items-center gap-2 rounded-xl bg-[#151d31] px-4 text-sm font-semibold text-white"><Download size={15} />{exportLabel}</button></div>
+      {error && <p role="alert" className="mb-3 rounded-xl bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">{error}</p>}
+      {(visible.length > 0 || checked.size > 0) && <div className="mb-2 flex shrink-0 flex-wrap items-center gap-3 px-1 text-xs text-slate-500">
+        <label className="inline-flex items-center gap-2 font-medium"><input type="checkbox" disabled={!visible.length || bulkBusy}
+          checked={allVisibleChecked} ref={(box) => { if (box) box.indeterminate = selectedMatches > 0 && !allVisibleChecked }}
+          onChange={() => toggleCheckedAll(visible.map((item) => item.stored_name), allVisibleChecked)}
+          className="h-4 w-4 rounded border-slate-300" />{filter === 'all' && !query ? '전체 선택' : '검색 결과 전체 선택'}</label>
+        {pages > 1 && <nav aria-label="미디어 목록 페이지" className="inline-flex items-center gap-2">
+          <button disabled={!current} onClick={() => changePage(current - 1)} className="rounded-lg border px-2 py-1 disabled:opacity-50">이전</button>
+          <span role="status">{offset + 1}–{Math.min(offset + pageSize, visible.length)} / {visible.length}개</span>
+          <button disabled={current + 1 === pages} onClick={() => changePage(current + 1)} className="rounded-lg border px-2 py-1 disabled:opacity-50">다음</button>
+        </nav>}
+        {checked.size > 0 && <span role="status" className="rounded-full bg-slate-100 px-2.5 py-1 font-semibold text-slate-600">{checked.size}개 선택됨{selectedMatches < checked.size && ` (숨겨진 선택 ${checked.size - selectedMatches}개 포함)`}</span>}
         {checked.size > 0 && <div className="ml-auto flex gap-2">
+          <button disabled={bulkBusy} onClick={() => setChecked(new Set())} className="rounded-lg px-2 py-1.5 text-slate-700 hover:bg-slate-50">선택 해제</button>
           <button disabled={bulkBusy} onClick={exportSelected} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"><Download size={13} />선택 항목 추출</button>
-          <button disabled={bulkBusy} onClick={() => void confirmRemoveSelected()} className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"><Trash2 size={13} />선택 항목 삭제</button>
+          <button disabled={bulkBusy} onClick={() => void confirmRemove(items.filter((item) => checked.has(item.stored_name)))} className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"><Trash2 size={13} />선택 항목 삭제</button>
         </div>}
       </div>}
-      {health && <div className="mb-3 shrink-0 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"><div className="flex items-center justify-between gap-3"><b>미디어 검사 결과</b><button onClick={() => setHealth(null)} className="font-semibold text-amber-700">닫기</button></div><div className="mt-2 space-y-1 leading-5">{health.missing.length > 0 && <p>누락된 참조 {health.missing.length}개: {health.missing.slice(0, 3).map((item) => `${item.filename} (${item.location})`).join(', ')}</p>}{health.mapped_missing.length > 0 && <p>APKG 미디어 맵에만 남은 파일 {health.mapped_missing.length}개</p>}{health.unused.length > 0 && <p>노트·디자인에서 쓰이지 않는 일반 파일 {health.unused.length}개</p>}{health.static_unreferenced.length > 0 && <p>참조되지 않는 디자인용 _ 파일 {health.static_unreferenced.length}개</p>}{health.case_collisions.length > 0 && <p>대소문자 충돌 {health.case_collisions.length}개</p>}{health.unindexed_entries.length > 0 && <p>미디어 맵에 없는 APKG 항목 {health.unindexed_entries.length}개</p>}{health.missing.length + health.mapped_missing.length + health.unused.length + health.static_unreferenced.length + health.case_collisions.length + health.unindexed_entries.length === 0 && <p>누락·중복·미사용 참조를 찾지 못했습니다.</p>}</div></div>}
-      <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-slate-200">{visible.length === 0 ? <div className="grid h-full min-h-40 place-items-center px-4 text-center text-sm text-slate-400">추가한 이미지, 음성, 영상, 폰트 파일이 여기에 표시됩니다.</div> : visible.map((item) => <div id={`media-${item.stored_name}`} key={item.stored_name} className={`flex flex-wrap items-center gap-3 border-b border-slate-100 px-4 py-3 last:border-0 transition-[background-color,box-shadow] duration-500 ${highlighted === item.stored_name ? 'bg-violet-100/90 shadow-[inset_0_0_0_2px_rgba(139,92,246,0.45)]' : ''}`}><input type="checkbox" checked={checked.has(item.stored_name)} onChange={() => toggleChecked(item.stored_name)} className="h-4 w-4 shrink-0 rounded border-slate-300" />{icon(item)}{editing === item.stored_name ? <input autoFocus value={renameDraft} disabled={renaming} onChange={(event) => setRenameDraft(event.target.value)} onBlur={() => { if (renameSkipBlur.current) { renameSkipBlur.current = false; return } void commitRename(item) }} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur() } else if (event.key === 'Escape') { event.preventDefault(); renameSkipBlur.current = true; setEditing(''); setRenameDraft(item.name) } }} className="min-w-0 flex-1 rounded-lg border border-indigo-300 bg-white px-2.5 py-1.5 text-sm font-medium text-slate-700 outline-none ring-2 ring-indigo-100" /> : <span className="min-w-0 flex-1 truncate text-sm font-medium" title={item.name}>{item.name}<small className="ml-2 text-xs font-normal text-slate-400">{formatSize(item.size)}</small></span>}{item.type === 'audio' && <button onClick={() => play(item)} className={`inline-flex h-9 items-center gap-2 rounded-lg px-3 text-xs font-semibold ${playing === item.stored_name ? 'bg-violet-600 text-white' : 'bg-violet-50 text-violet-700'}`}>{playing === item.stored_name ? '■ 정지' : '▶ 듣기'}</button>}{item.type === 'video' && <button onClick={() => setVideo(item)} className="inline-flex h-9 items-center gap-2 rounded-lg bg-rose-50 px-3 text-xs font-semibold text-rose-700"><Play size={14} />미리보기</button>}<button title="사용처 보기" disabled={usageBusy} onClick={() => void showUsage(item)} className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-50 hover:text-slate-700 disabled:opacity-50"><Link2 size={15} /></button><button title={copyLabel(item)} onClick={() => void copyReference(item)} className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-50 hover:text-slate-700"><Copy size={15} /></button><button title="파일명 수정" onClick={() => beginRename(item)} className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-50 hover:text-slate-700"><Pencil size={15} /></button><button title="저장" onClick={() => void downloadOne(item)} className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-50 hover:text-slate-700"><Download size={15} /></button><button onClick={() => void confirmRemove(item)} className="inline-flex h-9 items-center gap-2 rounded-lg px-3 text-xs font-semibold text-rose-600 hover:bg-rose-50"><Trash2 size={14} />삭제</button></div>)}</div>
+      {health && <div role="region" aria-label="미디어 검사 결과" className="mb-3 max-h-32 shrink-0 overflow-auto rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"><div className="flex items-center justify-between gap-3"><b>미디어 검사 결과</b><button onClick={() => setHealth(null)} className="font-semibold text-amber-700">닫기</button></div><div className="mt-2 space-y-1 leading-5">{health.missing.length > 0 && <p>누락된 참조 {health.missing.length}개: {health.missing.slice(0, 3).map((item) => `${item.filename} (${item.location})`).join(', ')}</p>}{health.mapped_missing.length > 0 && <p>APKG 미디어 맵에만 남은 파일 {health.mapped_missing.length}개</p>}{health.unused.length > 0 && <p>노트·디자인에서 쓰이지 않는 일반 파일 {health.unused.length}개</p>}{health.static_unreferenced.length > 0 && <p>참조되지 않는 디자인용 _ 파일 {health.static_unreferenced.length}개</p>}{health.case_collisions.length > 0 && <p>대소문자 충돌 {health.case_collisions.length}개</p>}{health.unindexed_entries.length > 0 && <p>미디어 맵에 없는 APKG 항목 {health.unindexed_entries.length}개</p>}{health.missing.length + health.mapped_missing.length + health.unused.length + health.static_unreferenced.length + health.case_collisions.length + health.unindexed_entries.length === 0 && <p>누락·중복·미사용 참조를 찾지 못했습니다.</p>}</div></div>}
+      <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-slate-200">
+        {visible.length === 0 ? <div role="status" className="grid h-full min-h-40 place-items-center px-4 text-center text-sm text-slate-600">
+          {loading ? '미디어를 불러오는 중…' : items.length ? '검색 결과가 없습니다.' : '추가한 이미지, 음성, 영상, 폰트 파일이 여기에 표시됩니다.'}
+        </div> : visible.slice(offset, offset + pageSize).map((item) => {
+          const selected = checked.has(item.stored_name)
+          const active = playing === item.stored_name
+          const action = 'inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-50 hover:text-slate-800 disabled:opacity-50'
+          return <div id={`media-${item.stored_name}`} key={item.stored_name} role="group" aria-label={`${item.name} · ${mediaTypeLabels[item.type]}`}
+            className={`flex flex-wrap items-center gap-3 border-b border-slate-100 px-4 py-3 last:border-0 ${highlighted === item.stored_name ? 'bg-violet-100 ring-2 ring-inset ring-violet-600' : selected ? 'bg-indigo-50' : ''}`}>
+            <input type="checkbox" aria-label={`${item.name} 선택`} checked={selected} disabled={bulkBusy}
+              onChange={() => toggleChecked(item.stored_name)} className="h-4 w-4 shrink-0 rounded border-slate-300" />
+            {icon(item)}
+            {editing === item.stored_name ? <input autoFocus aria-label={`${item.name} 새 파일명`} value={renameDraft} disabled={renaming}
+              onChange={(event) => setRenameDraft(event.target.value)}
+              onBlur={() => { if (renameSkipBlur.current) { renameSkipBlur.current = false; return } void commitRename(item) }}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return
+                if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur() }
+                else if (event.key === 'Escape') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  renameSkipBlur.current = true
+                  setEditing('')
+                  setRenameDraft(item.name)
+                  event.currentTarget.parentElement?.querySelector<HTMLButtonElement>('[title="파일명 수정"]')?.focus()
+                }
+              }} className="min-w-0 flex-1 rounded-lg border border-indigo-300 bg-white px-2.5 py-1.5 text-sm text-slate-700" />
+              : <span className="min-w-0 flex-1 truncate text-sm font-medium" title={item.name}>{item.name}
+                <small className="ml-2 text-xs font-normal text-slate-600">{formatSize(item.size)}</small>
+              </span>}
+            {item.type === 'audio' && <button aria-label={`${item.name} ${active ? '정지' : '듣기'}`} onClick={() => void play(item)}
+              className={`inline-flex h-9 items-center gap-2 rounded-lg px-3 text-xs font-semibold ${active ? 'bg-violet-600 text-white' : 'bg-violet-50 text-violet-700'}`}>{active ? '■ 정지' : '▶ 듣기'}</button>}
+            {item.type === 'video' && <button aria-label={`${item.name} 영상 미리보기`} aria-haspopup="dialog" onClick={() => setPreview(item)}
+              className="inline-flex h-9 items-center gap-2 rounded-lg bg-violet-50 px-3 text-xs text-violet-700"><Play size={14} />미리보기</button>}
+            <button title="사용처 보기" aria-label={`${item.name} 사용처 보기`} aria-haspopup="dialog" disabled={usageBusy} onClick={() => void showUsage(item)} className={action}><Link2 size={15} /></button>
+            <button title={copyLabel(item)} aria-label={`${item.name} ${copyLabel(item)}`} onClick={() => void copyReference(item)} className={action}><Copy size={15} /></button>
+            <button title="파일명 수정" aria-label={`${item.name} 파일명 수정`} onClick={() => beginRename(item)} className={action}><Pencil size={15} /></button>
+            <button title="저장" aria-label={`${item.name} 저장`} onClick={() => void downloadOne(item)} className={action}><Download size={15} /></button>
+            <button aria-label={`${item.name} 삭제`} aria-haspopup="dialog" disabled={bulkBusy} onClick={() => void confirmRemove([item])}
+              className="inline-flex h-9 items-center gap-2 rounded-lg px-3 text-xs font-semibold text-rose-700 hover:bg-rose-50"><Trash2 size={14} />삭제</button>
+          </div>
+        })}
+      </div>
     </section>
-    {video && <Dialog label={`${video.name} 미리보기`} onDismiss={() => setVideo(null)} dismissOnBackdrop className="fixed inset-0 grid place-items-center bg-slate-950/60 p-4"><div className="w-full max-w-3xl rounded-2xl bg-white p-4 shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="mb-3 flex items-center justify-between gap-3"><b className="truncate">{video.name}</b><button onClick={() => setVideo(null)} className="rounded-lg border px-3 py-1.5 text-xs font-semibold">닫기</button></div><video src={api.mediaUrl(video.stored_name, video.name)} controls autoPlay className="max-h-[70vh] w-full rounded-xl bg-slate-950" /></div></Dialog>}
+    {preview && <Dialog label={`${preview.name} 미리보기`} onDismiss={() => setPreview(null)} dismissOnBackdrop className="fixed inset-0 grid place-items-center bg-slate-950/60 p-4">
+      <div className="w-full max-w-3xl rounded-2xl bg-white p-4 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+        <div className="mb-3 flex items-center justify-between gap-3"><span className="truncate">{preview.name}</span><button onClick={() => setPreview(null)} className="rounded-lg border px-3 py-1.5 text-xs font-semibold">닫기</button></div>
+        {preview.type === 'image'
+          ? <img src={api.mediaUrl(preview.stored_name, preview.name)} alt={preview.name} className="mx-auto max-h-[70vh] max-w-full object-contain" />
+          : <video aria-label={preview.name} src={api.mediaUrl(preview.stored_name, preview.name)} controls autoPlay className="max-h-[70vh] w-full rounded-xl bg-slate-950" />}
+      </div>
+    </Dialog>}
     {deleteConfirm && !saving && <Modal
       title={deleteConfirm.targets.length === 1 ? `'${deleteConfirm.targets[0].name}'을(를) 제거할까요?` : `선택한 ${deleteConfirm.targets.length}개 파일을 제거할까요?`}
       description={deleteConfirmDescription(deleteConfirm)}
       tone="danger"
       confirmLabel={deleteBusy ? '삭제 중…' : '삭제'}
-      onCancel={deleteBusy ? undefined : cancelDeleteConfirm}
+      onCancel={deleteBusy ? undefined : () => setDeleteConfirm(null)}
       onConfirm={() => void performDelete()}
     />}
     {usage && (() => {
@@ -399,7 +477,7 @@ export function MediaPage({ onExport, onExportSelected, notify, saving = false }
           otherRefs.push(reference)
         }
       }
-      const sidePill = (label: string, lit: boolean) => <span className={`inline-flex h-6 items-center rounded-md px-2 text-[11px] font-bold ${lit ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-400'}`}>{label}</span>
+      const sidePill = (label: string, used: boolean) => <span className={`inline-flex h-6 items-center rounded-md px-2 text-[11px] ${used ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'}`}>{label} {used ? '사용' : '미사용'}</span>
       return <Dialog label={`${usage.item.name} 사용처`} onDismiss={() => setUsage(null)} dismissOnBackdrop className="fixed inset-0 grid place-items-center bg-slate-950/60 p-4"><div className="w-full max-w-lg rounded-2xl bg-white p-5 shadow-2xl" onClick={(event) => event.stopPropagation()}>
         <div className="mb-1 flex items-center justify-between gap-3"><b className="truncate">{usage.item.name} 사용처</b><button onClick={() => setUsage(null)} className="rounded-lg border px-3 py-1.5 text-xs font-semibold">닫기</button></div>
         <p className="mb-3 text-xs text-slate-400">{usage.references.length}곳에서 참조 중</p>

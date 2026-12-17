@@ -203,12 +203,12 @@ it('locks media during save and refreshes renumbered media and selections on suc
   fireEvent.click(screen.getByRole('checkbox', { name: '전체 선택' }))
   expect(screen.getByText('1개 선택됨')).toBeTruthy()
   act(() => window.dispatchEvent(new Event('ankihelper:request-save')))
-  await waitFor(() => expect(screen.getByRole('button', { name: '삭제' }).matches(':disabled')).toBe(true))
+  await waitFor(() => expect(screen.getByRole('button', { name: 'B.mp3 삭제' }).matches(':disabled')).toBe(true))
   await act(async () => finish())
   await waitFor(() => expect(document.getElementById('media-0')?.textContent).toContain('B.mp3'))
   expect(document.getElementById('media-1')).toBeNull()
   expect(screen.queryByText('1개 선택됨')).toBeNull()
-  expect(screen.getByRole('button', { name: '삭제' }).matches(':disabled')).toBe(false)
+  expect(screen.getByRole('button', { name: 'B.mp3 삭제' }).matches(':disabled')).toBe(false)
 })
 
 it('renames a pending draft after leaving the design page, and saves the updated reference', async () => {

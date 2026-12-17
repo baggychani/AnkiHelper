@@ -133,6 +133,10 @@ class DeckPackage:
     card_recoveries: dict[int, tuple[Path, tuple[int, int, int]]] = dataclass_field(default_factory=dict)
     recovery_path: Path | None = None
     confirmation_nonce: str = dataclass_field(default_factory=lambda: uuid4().hex, repr=False)
+    media_sizes: dict[str, int] = dataclass_field(default_factory=dict, repr=False, compare=False)
+    media_order: list[tuple[str, str]] = dataclass_field(default_factory=list, repr=False, compare=False)
+    media_payloads: dict[str, bytes] = dataclass_field(default_factory=dict, repr=False, compare=False)
+    media_etags: dict[str, str] = dataclass_field(default_factory=dict, repr=False, compare=False)
 
 
 class ApkgReadError(RuntimeError):
@@ -186,7 +190,8 @@ def read_apkg(path: str | Path) -> DeckPackage:
         db_name = _find_collection(entries)
         if not db_name:
             raise ApkgReadError("Anki 컬렉션 데이터베이스를 찾지 못했습니다.")
-        media = _read_media_map(archive, entries)
+        sizes = {item.filename: item.file_size for item in archive.infolist() if item.filename.isdigit()}
+        media = _read_media_map(archive, entries, sizes=sizes)
         database_bytes = archive.read(db_name)
         if db_name.endswith(".anki21b"):
             database_bytes = _decompress_anki21b(database_bytes)
@@ -203,6 +208,7 @@ def read_apkg(path: str | Path) -> DeckPackage:
         finally:
             db.close()
         package.source_revision = revision
+        package.media_sizes = sizes
         return package
     except sqlite3.DatabaseError as exc:
         raise ApkgReadError(
@@ -251,7 +257,10 @@ def _check_media_keys(keys) -> None:
         raise ValueError("미디어 인덱스에 잘못된 파일 번호가 있습니다.")
 
 
-def _read_media_map(archive: zipfile.ZipFile, entries: set[str]) -> dict[str, str]:
+def _read_media_map(
+    archive: zipfile.ZipFile, entries: set[str], *, sizes: dict[str, int] | None = None,
+    records: dict[str, bytes] | None = None,
+) -> dict[str, str]:
     if "media" not in entries:
         if any(name.isdigit() for name in entries):
             raise ApkgReadError("미디어 파일은 있지만 미디어 인덱스가 없습니다.")
@@ -279,10 +288,19 @@ def _read_media_map(archive: zipfile.ZipFile, entries: set[str]) -> dict[str, st
             if content and not parts.get(1):
                 raise ValueError("미디어 항목을 찾지 못했습니다.")
             for index, entry in enumerate(parts.get(1, [])):
-                names = _protobuf_parts(entry).get(1, [])
+                numbers: dict[int, int] = {}
+                fields = _protobuf_parts(entry, numbers)
+                names = fields.get(1, [])
                 if len(names) != 1 or not names[0]:
                     raise ValueError("미디어 파일 이름이 없습니다.")
                 output[str(index)] = names[0].decode("utf-8")
+                # The ZIP size includes Anki's inner zstd frame. The index
+                # records the original file size, including zero-length files.
+                if sizes is not None and str(index) in sizes and 2 in numbers:
+                    sizes[str(index)] = numbers[2]
+                hashes = fields.get(3, [])
+                if records is not None and len(hashes) == 1 and len(hashes[0]) == 20 and 2 in numbers:
+                    records[str(index)] = entry
         if not output and any(name.isdigit() for name in entries):
             raise ValueError("미디어 파일은 있지만 미디어 인덱스가 비어 있습니다.")
         return output
@@ -523,6 +541,33 @@ def _encode_modern_media_index(entries: list[tuple[str, bytes]]) -> bytes:
         entry.extend(_protobuf_bytes_field(3, hashlib.sha1(payload).digest()))
         output.extend(_protobuf_bytes_field(1, bytes(entry)))
     return bytes(output)
+
+
+def _write_modern_media(
+    package: DeckPackage, source: zipfile.ZipFile, output: zipfile.ZipFile, records: dict[str, bytes],
+) -> None:
+    """Reindex one member at a time. Unchanged Anki media already has a SHA-1 and zstd frame."""
+    unindexed = {key for key in package.archive_entries if key.isdigit()} - package.media.keys() - package.removed_media
+    if unindexed:
+        raise ValueError("인덱스에 없는 미디어가 있어 파일 손실을 막기 위해 저장을 중단했습니다.")
+    index = bytearray()
+    for position, stored in enumerate(sorted(package.media, key=int)):
+        name = package.media[stored]
+        staged = package.pending_media.get(stored)
+        if staged is None and stored not in package.archive_entries:
+            raise ValueError(f"원본 미디어 파일을 찾을 수 없습니다: {name}")
+        payload = staged.read_bytes() if staged else source.read(stored)
+        # A staged replacement must never inherit the old checksum. For a
+        # legacy index or incomplete metadata, rebuild from the actual bytes.
+        if staged is None and stored in records and payload.startswith(b"\x28\xb5\x2f\xfd"):
+            record = _replace_protobuf_text(records[stored], 1, name)
+            index.extend(_protobuf_bytes_field(1, record))
+        else:
+            decoded = payload if staged else decode_media_payload(payload)
+            index.extend(_encode_modern_media_index([(name, decoded)]))
+            payload = _compress_anki21b(decoded)
+        output.writestr(str(position), payload, compress_type=zipfile.ZIP_STORED)
+    output.writestr("media", _compress_anki21b(bytes(index)), compress_type=zipfile.ZIP_STORED)
 
 
 def _replace_protobuf_text(blob: bytes, field_number: int, text: str) -> bytes:
@@ -1305,60 +1350,33 @@ def write_apkg_snapshot(package: DeckPackage, target: Path, *, backup: bool = Fa
                     updated_database = _compress_anki21b(updated_database)
                 with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".anki-helper-", suffix=".apkg", delete=False) as output_file:
                     temp_output = Path(output_file.name)
-                original_media_index = source_archive.read("media") if "media" in package.archive_entries else b""
                 modern_media = package.database_name.endswith(".anki21b")
-                media_changed = bool(package.pending_media or package.removed_media) or (
-                    modern_media and package.media != _read_media_map(source_archive, package.archive_entries)
-                )
-                modern_index_is_protobuf = False
-                if modern_media and original_media_index.startswith(b"\x28\xb5\x2f\xfd"):
-                    try:
-                        json.loads(_decompress_anki21b(original_media_index).decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        modern_index_is_protobuf = True
-                preserve_modern_index = modern_index_is_protobuf and not media_changed
-                rebuilt_media: list[tuple[str, str, bytes]] = []
-                if modern_media and not preserve_modern_index:
-                    unindexed = {key for key in package.archive_entries if key.isdigit()} - package.media.keys() - package.removed_media
-                    if unindexed:
-                        raise ValueError("인덱스에 없는 미디어가 있어 파일 손실을 막기 위해 저장을 중단했습니다.")
-
-                    def media_order(item: tuple[str, str]) -> tuple[int, int | str]:
-                        stored_name = item[0]
-                        return (0, int(stored_name)) if stored_name.isdigit() else (1, stored_name)
-
-                    for new_index, (stored_name, name) in enumerate(sorted(package.media.items(), key=media_order)):
-                        staged_path = package.pending_media.get(stored_name)
-                        if staged_path:
-                            decoded = staged_path.read_bytes()
-                        else:
-                            decoded = decode_media_payload(source_archive.read(stored_name))
-                        rebuilt_media.append((str(new_index), name, decoded))
-                    media_payload = _compress_anki21b(
-                        _encode_modern_media_index([(name, decoded) for _stored, name, decoded in rebuilt_media])
+                records: dict[str, bytes] = {}
+                if modern_media:
+                    original_names = _read_media_map(source_archive, package.archive_entries, records=records)
+                    rebuild = bool(
+                        package.pending_media or package.removed_media or package.media != original_names
+                        or not records or len(records) != len(original_names)
                     )
-                elif preserve_modern_index:
-                    media_payload = original_media_index
+                    media_payload = None if rebuild else source_archive.read("media")
                 else:
+                    rebuild = False
                     media_payload = json.dumps(package.media, ensure_ascii=False).encode("utf-8")
-                    if original_media_index.startswith(b"\x28\xb5\x2f\xfd"):
+                    if "media" in package.archive_entries and source_archive.read("media").startswith(b"\x28\xb5\x2f\xfd"):
                         media_payload = _compress_anki21b(media_payload)
                 with zipfile.ZipFile(temp_output, "w", zipfile.ZIP_DEFLATED) as output:
                     for item in source_archive.infolist():
                         if item.filename in package.removed_media:
                             continue
-                        if rebuilt_media and (item.filename == "media" or item.filename in package.archive_entries and item.filename.isdigit()):
+                        if rebuild and (item.filename == "media" or item.filename.isdigit()):
                             continue
                         payload = updated_database if item.filename == package.database_name else media_payload if item.filename == "media" else source_archive.read(item.filename)
                         output.writestr(item, payload)
-                    if "media" not in package.archive_entries:
-                        output.writestr("media", media_payload)
-                    if rebuilt_media:
-                        if "media" in package.archive_entries:
-                            output.writestr("media", media_payload)
-                        for stored_name, _name, decoded in rebuilt_media:
-                            output.writestr(stored_name, _compress_anki21b(decoded))
+                    if rebuild:
+                        _write_modern_media(package, source_archive, output, records)
                     else:
+                        if "media" not in package.archive_entries:
+                            output.writestr("media", media_payload)
                         for stored_name, staged_path in package.pending_media.items():
                             output.write(staged_path, stored_name)
             finally:
@@ -1949,10 +1967,22 @@ def _available_stored_media(package: DeckPackage, filename: str) -> str | None:
 
 def _read_media_bytes(package: DeckPackage, stored_name: str) -> bytes:
     staged_path = package.pending_media.get(stored_name)
-    if staged_path and staged_path.is_file():
+    if staged_path:
         return staged_path.read_bytes()
+    _check_source_revision(package)
+    cache = package.media_payloads
+    if stored_name in cache:
+        return cache[stored_name]
     with zipfile.ZipFile(package.source) as archive:
-        return decode_media_payload(archive.read(stored_name))
+        payload = decode_media_payload(archive.read(stored_name))
+    # Media range requests and repeated previews often read the same file.
+    # Keep the cache bounded and owned by this workspace and source revision.
+    limit = 32 * 1024 * 1024
+    if package.source_revision is not None and len(payload) <= limit:
+        while cache and (len(cache) >= 64 or sum(map(len, cache.values())) + len(payload) > limit):
+            del cache[next(iter(cache))]
+        cache[stored_name] = payload
+    return payload
 
 
 def design_media_lists(package: DeckPackage, note_type: NoteType) -> tuple[list[str], list[str]]:
@@ -2148,7 +2178,7 @@ def _media_type(name: str) -> Literal["audio", "image", "video", "font", "other"
     return "other"
 
 
-def _media_item(package: DeckPackage, stored_name: str, original_name: str, archive: zipfile.ZipFile | None = None) -> dict[str, Any] | None:
+def _media_item(package: DeckPackage, stored_name: str, original_name: str) -> dict[str, Any] | None:
     if stored_name in package.removed_media:
         return None
     staged_path = package.pending_media.get(stored_name)
@@ -2157,9 +2187,9 @@ def _media_item(package: DeckPackage, stored_name: str, original_name: str, arch
             return None
         size = staged_path.stat().st_size
     else:
-        if archive is None or stored_name not in package.archive_entries:
+        if stored_name not in package.archive_entries or stored_name not in package.media_sizes:
             return None
-        size = archive.getinfo(stored_name).file_size
+        size = package.media_sizes[stored_name]
     return {"name": original_name, "stored_name": stored_name, "size": size, "type": _media_type(original_name)}
 
 
@@ -2169,13 +2199,15 @@ def _media_bytes(package: DeckPackage, stored_name: str, archive: zipfile.ZipFil
 
 
 def media_items(package: DeckPackage) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    with zipfile.ZipFile(package.source) as archive:
-        for stored_name, original_name in package.media.items():
-            item = _media_item(package, stored_name, original_name, archive)
-            if item:
-                items.append(item)
-    return sorted(items, key=lambda item: item["name"].casefold())
+    _check_source_revision(package)
+    if not package.media_sizes and package.media.keys() & package.archive_entries:
+        # Support packages constructed directly from an already-open database.
+        with zipfile.ZipFile(package.source) as archive:
+            package.media_sizes = {item.filename: item.file_size for item in archive.infolist() if item.filename.isdigit()}
+    order = package.media_order
+    if len(order) != len(package.media) or any(package.media.get(key) != name for key, name in order):
+        package.media_order = sorted(package.media.items(), key=lambda pair: pair[1].casefold())
+    return [item for key, name in package.media_order if (item := _media_item(package, key, name))]
 
 
 def _safe_media_name(name: str) -> str:
@@ -2313,6 +2345,8 @@ def remove_media(package: DeckPackage, stored_name: str) -> None:
         staged_path.unlink(missing_ok=True)
     elif stored_name in package.archive_entries:
         package.removed_media.add(stored_name)
+    package.media_payloads.pop(stored_name, None)
+    package.media_etags.pop(stored_name, None)
     del package.media[stored_name]
 
 
@@ -2430,8 +2464,11 @@ def rename_media(package: DeckPackage, stored_name: str, new_name: str) -> dict[
     else:
         if stored_name not in package.archive_entries or stored_name in package.removed_media:
             raise ValueError("미디어 파일을 찾을 수 없습니다.")
-        with zipfile.ZipFile(package.source) as archive:
-            size = archive.getinfo(stored_name).file_size
+        if stored_name in package.media_sizes:
+            size = package.media_sizes[stored_name]
+        else:
+            with zipfile.ZipFile(package.source) as archive:
+                size = archive.getinfo(stored_name).file_size
 
     if cleaned == old_name:
         return {"name": old_name, "stored_name": stored_name, "size": size, "type": _media_type(old_name)}
