@@ -1,7 +1,34 @@
 import { useCallback, useEffect, useRef, type CSSProperties } from 'react'
-import { FileSpreadsheet, FolderOpen, LoaderCircle, Sparkles } from 'lucide-react'
+import { FileSpreadsheet, FolderOpen, LoaderCircle } from 'lucide-react'
+import wand from '../assets/welcome-wand.webp'
+import wandStill from '../assets/welcome-wand-still.webp'
 
 const WELCOME_POINTER_TRACKING_ENABLED = false
+
+function WelcomeWand() {
+  const lastCast = useRef(0)
+
+  return (
+    <picture aria-hidden="true" className="welcome-rise mx-auto mb-2 block size-24 lg:mb-3 lg:size-[108px]">
+      <source media="(prefers-reduced-motion: reduce)" srcSet={wandStill} />
+      <img
+        className="welcome-wand"
+        src={wand}
+        width={108}
+        height={108}
+        alt=""
+        draggable={false}
+        onLoad={() => { lastCast.current = performance.now() }}
+        onPointerEnter={({ currentTarget }) => {
+          // Replay the single-pass WebP only after the last sparkle has faded.
+          if (currentTarget.currentSrc === currentTarget.src && performance.now() - lastCast.current > 2200) {
+            currentTarget.src = wand
+          }
+        }}
+      />
+    </picture>
+  )
+}
 
 export function Welcome({ onOpen, busy, dragActive }: { onOpen: () => void; busy: boolean; dragActive: boolean }) {
   const rootRef = useRef<HTMLDivElement>(null)
@@ -72,9 +99,7 @@ export function Welcome({ onOpen, busy, dragActive }: { onOpen: () => void; busy
       <div aria-hidden className="welcome-mesh pointer-events-none absolute inset-0" />
       <div className={`pointer-events-none absolute inset-4 rounded-[18px] border border-dashed border-cyan-200/0 transition lg:rounded-[24px] ${dragActive ? 'border-cyan-200/70 bg-cyan-200/[.04]' : ''}`} />
       <div className="welcome-content relative max-w-xl text-center">
-        <div className="welcome-rise welcome-sparkle-shell mx-auto mb-5 grid h-14 w-14 place-items-center rounded-[19px] bg-white/10 ring-1 ring-white/15 lg:mb-7 lg:h-16 lg:w-16 lg:rounded-[22px]">
-          <Sparkles className="text-violet-200" size={29} />
-        </div>
+        <WelcomeWand />
         <h2 className="text-[36px] font-extrabold leading-[1.14] tracking-[-.05em] text-white sm:text-[40px] lg:text-[46px]">
           <span className="welcome-rise welcome-delay-title block">복잡한 Anki 파일,</span>
           <span className="welcome-rise welcome-delay-subtitle block bg-gradient-to-r from-indigo-300 via-violet-300 to-cyan-200 bg-clip-text text-transparent">누구보다 쉽게 다루세요.</span>

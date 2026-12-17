@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-120 -80 1440 960" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="veil" gradientUnits="userSpaceOnUse" x1="432" y1="338" x2="1220" y2="608">
+      <stop stop-color="#e874d3" stop-opacity="0"/>
+      <stop offset=".23" stop-color="#a059f6" stop-opacity=".36"/>
+      <stop offset=".49" stop-color="#554bf6" stop-opacity=".74"/>
+      <stop offset=".67" stop-color="#258dff" stop-opacity=".87"/>
+      <stop offset=".84" stop-color="#32d0ee" stop-opacity=".68"/>
+      <stop offset="1" stop-color="#4ce8ef" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="light" gradientUnits="userSpaceOnUse" x1="310" y1="190" x2="310" y2="890">
+      <stop stop-color="#e569fc" stop-opacity="0"/>
+      <stop offset=".28" stop-color="#f47abf" stop-opacity=".47"/>
+      <stop offset=".61" stop-color="#ffada3" stop-opacity=".78"/>
+      <stop offset="1" stop-color="#ff9551" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="haze" x="-35%" y="-45%" width="170%" height="190%"><feGaussianBlur stdDeviation="55"/></filter>
+    <filter id="soft" x="-30%" y="-35%" width="160%" height="170%"><feGaussianBlur stdDeviation="21"/></filter>
+    <filter id="fold" x="-35%" y="-35%" width="170%" height="170%"><feGaussianBlur stdDeviation="13"/></filter>
+    <path id="wave" d="M369 688 C484 154 843 735 1041 352 C1116 206 1268 237 1430 286 C1083 202 1143 639 931 683 C756 720 547 394 369 688Z"/>
+  </defs>
+  <use href="#wave" fill="url(#veil)" filter="url(#haze)"/>
+  <use href="#wave" fill="url(#veil)" filter="url(#soft)"/>
+  <path fill="url(#veil)" filter="url(#fold)"
+        d="M551 505 C843 500 945 835 1080 400 C969 871 779 554 551 505Z"/>
+  <path fill="url(#light)" filter="url(#soft)"
+        d="M-150 197 C149 91 181 480 246 639 Q309 780 381 935 C282 726 170 578 131 485 C83 370 -29 308 -150 324Z"/>
+  <path fill="url(#light)" filter="url(#fold)"
+        d="M332 933 C303 651 174 317 559 255 C252 362 317 566 332 933Z"/>
+</svg>

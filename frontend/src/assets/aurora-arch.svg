@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-120 -80 1440 960" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="silk" gradientUnits="userSpaceOnUse" x1="185" y1="505" x2="588" y2="87">
+      <stop stop-color="#f67b98" stop-opacity="0"/>
+      <stop offset=".23" stop-color="#ea72cf" stop-opacity=".48"/>
+      <stop offset=".45" stop-color="#8944f4" stop-opacity=".85"/>
+      <stop offset=".65" stop-color="#414bff" stop-opacity=".85"/>
+      <stop offset=".84" stop-color="#2984ff" stop-opacity=".6"/>
+      <stop offset="1" stop-color="#43e1ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="lip" gradientUnits="userSpaceOnUse" x1="180" y1="440" x2="519" y2="108">
+      <stop stop-color="#ffa486" stop-opacity="0"/>
+      <stop offset=".26" stop-color="#ff93be"/>
+      <stop offset=".49" stop-color="#be86ff"/>
+      <stop offset=".75" stop-color="#71b7ff"/>
+      <stop offset="1" stop-color="#64edff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="tail" x2="0" y2="1">
+      <stop stop-color="#ff91b0" stop-opacity="0"/>
+      <stop offset=".48" stop-color="#a55aff" stop-opacity=".54"/>
+      <stop offset=".82" stop-color="#4653ed" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#4653ed" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="haze" x="-40%" y="-50%" width="180%" height="200%"><feGaussianBlur stdDeviation="66"/></filter>
+    <filter id="soft" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="25"/></filter>
+    <filter id="edge" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="12"/></filter>
+    <path id="arch" d="M321 918 C412 609 98 486 181 292 C244 144 464 136 657 260 C826 370 1097 350 1338 772 C1002 554 804 624 565 450 C337 284 283 540 321 918Z"/>
+  </defs>
+  <path fill="url(#tail)" filter="url(#haze)" d="M-240 186 C117 173 139 668 336 828 C126 580 26 811 -240 743Z"/>
+  <use href="#arch" fill="url(#silk)" filter="url(#haze)" opacity=".86"/>
+  <use href="#arch" fill="url(#silk)" filter="url(#soft)" opacity=".88"/>
+  <path fill="url(#lip)" opacity=".68" filter="url(#edge)"
+        d="M299 712 C265 522 91 415 178 278 C249 166 402 124 582 216 C413 155 270 198 211 302 C147 413 273 509 299 712Z"/>
+</svg>

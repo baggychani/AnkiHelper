@@ -45,8 +45,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
     animation: none;
   }
 
-  .welcome-sparkle-shell,
-  .welcome-sparkle-shell::before,
   .welcome-aurora-pointer,
   .welcome-glow-orb,
   .welcome-content {
@@ -64,9 +62,50 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 }
 
 .welcome-ambient {
-  background:
-    radial-gradient(ellipse 58% 50% at 12% 13%, rgba(99, 102, 241, .18), transparent 66%),
-    radial-gradient(ellipse 48% 44% at 88% 90%, rgba(13, 148, 136, .1), transparent 70%);
+  opacity: .12;
+  /* Keep the moving folds visible around the wand and dim them under the text. */
+  mask-image: radial-gradient(ellipse 43% 42% at 50% 55%, rgb(0 0 0 / 10%),
+    rgb(0 0 0 / 22%) 36%, #000 95%);
+}
+
+.welcome-ambient::before,
+.welcome-ambient::after {
+  content: '';
+  position: absolute;
+  inset: -10%;
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+}
+
+.welcome-ambient::before {
+  background-image: url('./assets/aurora-arch.svg');
+  opacity: .84;
+}
+
+.welcome-ambient::after {
+  background-image: url('./assets/aurora-veil.svg');
+  mix-blend-mode: screen;
+  opacity: .76;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .welcome-ambient::before {
+    animation: welcome-arch 19s ease-in-out infinite;
+  }
+
+  .welcome-ambient::after {
+    animation: welcome-veil 24s ease-in-out infinite;
+  }
+}
+
+@keyframes welcome-arch {
+  34% { transform: translate(5%, -3%) skewY(4deg) scaleY(1.05); opacity: .96; }
+  72% { transform: translate(-3%, 4%) skewY(-3deg); opacity: .72; }
+}
+
+@keyframes welcome-veil {
+  36% { transform: translate(-5%, 3%) skewX(-4deg) scaleX(1.04); opacity: .62; }
+  68% { transform: translate(4%, -4%) skewX(4deg) scaleY(1.08); opacity: .9; }
 }
 
 .welcome-shell.welcome-pointer-tracking-off .welcome-aurora-pointer,
@@ -113,44 +152,21 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
   will-change: transform;
 }
 
-.welcome-sparkle-shell {
-  position: relative;
-  isolation: isolate;
-  background: linear-gradient(145deg, rgba(255, 255, 255, .13), rgba(255, 255, 255, .055));
-  animation: welcome-sparkle-float 5.6s cubic-bezier(.45, 0, .55, 1) infinite;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .11), 0 14px 34px rgba(2, 6, 23, .24);
+.welcome-wand {
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  filter: drop-shadow(0 2px 12px rgb(139 128 255 / 28%));
 }
 
-.welcome-sparkle-shell::before {
-  position: absolute;
-  z-index: -1;
-  inset: -9px;
-  border: 1px solid rgba(196, 181, 253, .13);
-  border-radius: 28px;
-  content: '';
-  opacity: 0;
-  transform: scale(.88);
-  animation: welcome-sparkle-halo 5.6s cubic-bezier(.45, 0, .55, 1) infinite;
-}
-
-@keyframes welcome-sparkle-float {
-  0%, 100% {
-    transform: translateY(0);
-  }
-  50% {
-    transform: translateY(-3px);
+@media (prefers-reduced-motion: no-preference) {
+  .welcome-wand {
+    animation: welcome-wand-float 4s ease-in-out 4s infinite;
   }
 }
 
-@keyframes welcome-sparkle-halo {
-  0%, 100% {
-    opacity: 0;
-    transform: scale(.88);
-  }
-  48% {
-    opacity: .7;
-    transform: scale(1);
-  }
+@keyframes welcome-wand-float {
+  50% { transform: translateY(-4px) rotate(2deg); }
 }
 
 .welcome-action-btn {
