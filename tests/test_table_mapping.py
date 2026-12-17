@@ -70,7 +70,7 @@ class TableMappingTests(unittest.TestCase):
     def test_template_mapping_follows_field_order_and_rejects_repeated_ordinals(self):
         fields = self.template.note_types[0].fields
         fields.reverse()
-        with patch.object(backend, "_read_note_type_source", return_value=(self.template, None)):
+        with patch("anki_helper.api_tables._read_note_type_source", return_value=(self.template, None)):
             inspected = self.client.post("/api/note-types/source", json={"path": str(self.template.source)})
             self.assertEqual([field["name"] for field in inspected.json()["note_types"][0]["fields"]], ["단어", "뜻"])
             with patch.object(self.template.note_types[0], "fields", [fields[0], fields[0]]):

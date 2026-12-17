@@ -47,11 +47,11 @@ class MediaCacheTests(unittest.TestCase):
         with patch.object(backend.app.state, "workspace", state), TestClient(backend.app) as client:
             path = "/api/media/0"
             preview_path = f"/api/preview-media/{state.preview_token}/0"
-            with patch.object(backend, "media_items", side_effect=AssertionError("unexpected full list")), \
+            with patch("anki_helper.api_media.media_items", side_effect=AssertionError("unexpected full list")), \
                     patch("anki_helper.media.decode_media_payload", wraps=apkg.decode_media_payload) as decode:
                 initial = client.get(path)
                 self.assertEqual(initial.content, self.entries[0][1])
-                with patch.object(backend.hashlib, "sha256", side_effect=AssertionError("unexpected second hash")):
+                with patch("anki_helper.api_media.hashlib.sha256", side_effect=AssertionError("unexpected second hash")):
                     partial = client.get(preview_path, headers={"range": "bytes=0-3"})
                 self.assertEqual(initial.headers["etag"], partial.headers["etag"])
                 self.assertEqual((partial.status_code, partial.content), (206, b"ID3-"))

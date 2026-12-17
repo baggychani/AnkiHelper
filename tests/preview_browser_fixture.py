@@ -7,9 +7,11 @@ import math
 import struct
 import tempfile
 import wave
+from functools import partial
 from pathlib import Path
+from secrets import token_urlsafe
 
-from anki_helper import backend
+from anki_helper import preview
 from anki_helper.anki_package import DeckPackage, Field, render_template
 
 
@@ -58,15 +60,18 @@ def main() -> None:
         values = ["[sound:question.wav]", "[sound:answer.wav]"]
         question = render_template("{{Q}}", fields, values)
         answer = render_template("{{FrontSide}}<hr>{{A}}", fields, values, front_html=question, is_answer=True)
-        style = f"<style>{backend._replay_button_css}</style>"
-        base = f"http://127.0.0.1:8765/api/preview-media/{backend.app.state.workspace.preview_token}/"
+        style = f"<style>{preview.REPLAY_BUTTON_CSS}</style>"
+        origin = "http://127.0.0.1:8765"
+        token = token_urlsafe(32)
+        embed = partial(preview.embed_preview_media, package=package, media_base_url=origin, preview_token=token)
+        base = f"{origin}/api/preview-media/{token}/"
         print(json.dumps({
-            "front": backend._embed_preview_media(front, package=package),
-            "back": backend._embed_preview_media(back, package=package),
+            "front": embed(front),
+            "back": embed(back),
             "assetUrl": base + "0",
             "svg": badge.read_text(),
-            "question": backend._embed_preview_media(style + question, package=package),
-            "answer": backend._embed_preview_media(style + answer, package=package),
+            "question": embed(style + question),
+            "answer": embed(style + answer),
             "questionUrl": base + "2",
             "answerUrl": base + "3",
             "wav": base64.b64encode(tone()).decode("ascii"),

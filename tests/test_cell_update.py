@@ -71,7 +71,7 @@ class CellUpdateTests(unittest.TestCase):
                 return super().__getitem__(pos)
 
         self.item.notes = OnlyLastRow(self.item.notes)
-        with patch.object(backend, "_workspace_data", side_effect=AssertionError("unexpected full response")):
+        with patch.object(backend.BackendState, "data", side_effect=AssertionError("unexpected full response")):
             self.compact(1, 1, "달\n🌙", 0, 0)
         self.assertEqual(self.item.notes[1], ["moon", "달\n🌙", ""])
 

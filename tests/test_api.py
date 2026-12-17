@@ -20,7 +20,7 @@ API_TESTS_AVAILABLE = find_spec("fastapi") is not None and find_spec("httpx2") i
 if API_TESTS_AVAILABLE:
     from fastapi.testclient import TestClient
 
-    from anki_helper import backend
+    from anki_helper import api_media, backend
 
 
 @unittest.skipUnless(API_TESTS_AVAILABLE, "FastAPI and httpx2 are required for API integration tests")
@@ -345,14 +345,14 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(409, blocked.status_code, blocked.text)
             self.assertIn("badge0.svg", blocked.json()["detail"])
 
-            real_health = backend.media_health
+            real_health = api_media.media_health
             calls = []
 
             def counted(package):
                 calls.append(package)
                 return real_health(package)
 
-            with patch("anki_helper.backend.media_health", counted):
+            with patch("anki_helper.api_media.media_health", counted):
                 forced = client.post("/api/media/delete", json={"stored_names": stored_names, "force": True})
 
             self.assertEqual(200, forced.status_code, forced.text)
