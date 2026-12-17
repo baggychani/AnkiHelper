@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
+from .apkg_codec import _protobuf_parts
 from .card_generation import compile_rules
 from .models import Card, CardIndex, DeckPackage, NoteType
 
@@ -32,9 +33,15 @@ def read_index(db: sqlite3.Connection, package: DeckPackage) -> CardIndex:
     tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "decks" in tables:
         index.decks = {did: name.replace("\x1f", "::") for did, name in db.execute("SELECT id, name FROM decks")}
+        if "kind" in {row[1] for row in db.execute("PRAGMA table_info(decks)")}:
+            index.filtered_decks = {
+                did for did, kind in db.execute("SELECT id, kind FROM decks") if kind and 2 in _protobuf_parts(kind)
+            }
     elif "decks" in {row[1] for row in db.execute("PRAGMA table_info(col)")}:
         raw = db.execute("SELECT decks FROM col").fetchone()[0]
-        index.decks = {int(k): v.get("name", "") for k, v in json.loads(raw or "{}").items()}
+        decks = json.loads(raw or "{}")
+        index.decks = {int(k): v.get("name", "") for k, v in decks.items()}
+        index.filtered_decks = {int(k) for k, v in decks.items() if v.get("dyn")}
     if "cards" not in tables:
         return index
     counts = dict(db.execute("SELECT cid, count(*) FROM revlog GROUP BY cid")) if "revlog" in tables else {}
@@ -75,9 +82,11 @@ def plans(
         previous = index.by_note.get(nid, []) if nid is not None else []
         tag = tags[pos] if pos < len(tags) else ""
         # A partial export may intentionally omit siblings. A CSS-only save
-        # must not manufacture them. Reuse counts only for exact original rows.
-        if not changed_layout and nid is not None and index.rows.get(nid) == (item.id, tuple(values), tag):
-            if changes_only:
+        # or a deck move must not manufacture them.
+        original = index.rows.get(nid) if nid is not None and not changed_layout else None
+        same_fields = original is not None and original[0] == item.id and original[1] == tuple(values)
+        if same_fields and original[2] == tag:
+            if changes_only and pos not in item.moved_decks:
                 continue
             if nid not in index.original_blanks:
                 wanted = set(rules.ordinals(values, tag))
@@ -94,11 +103,15 @@ def plans(
             else:
                 remove.append(card)
         existing = {c.ordinal for c in keep}
+        if same_fields:
+            # On a tag-only edit, add only templates newly enabled by {{Tags}}.
+            existing.update(rules.ordinals(values, original[2]))
         add = [ordinal for ordinal in sequence if ordinal not in existing]
-        if not keep and not add:
+        fallback = not keep and not add and not same_fields
+        if fallback:
             # Anki keeps a note addressable even if every front is blank.
             add = [0]
-        blank = sum(c.ordinal not in wanted for c in keep) + int(not keep and not wanted)
+        blank = sum(c.ordinal not in wanted for c in keep) + int(fallback)
         yield Plan(pos, nid, keep, remove, add, blank)
 
 
@@ -180,7 +193,38 @@ def _check_recovery(package: DeckPackage, cards: list[Card], verified: set[Path]
             verified.add(path)
 
 
-def sync_cards(db: sqlite3.Connection, package: DeckPackage) -> None:
+def _delete_cards(db: sqlite3.Connection, nid: int, cards: list[Card], *, graves: bool) -> None:
+    for card in cards:
+        if card.reviews and db.execute("DELETE FROM revlog WHERE cid=?", (card.id,)).rowcount != card.reviews:
+            raise ValueError("제거할 카드의 복습 기록 수가 원본과 다릅니다.")
+        if db.execute("DELETE FROM cards WHERE id=? AND nid=?", (card.id, nid)).rowcount != 1:
+            raise ValueError("제거할 카드를 원본에서 찾을 수 없습니다.")
+        if graves:
+            db.execute("INSERT OR IGNORE INTO graves(oid,type,usn) VALUES (?,0,-1)", (card.id,))
+
+
+def _move_cards(
+    db: sqlite3.Connection, index: CardIndex, plan: Plan, destination: int, updated_at: Callable[[int], int],
+) -> list[Card]:
+    if destination not in index.decks or destination in index.filtered_decks:
+        raise ValueError("이동할 일반 덱을 찾을 수 없습니다.")
+    if any(c.original_deck or c.did in index.filtered_decks for c in index.by_note.get(plan.nid, ())):
+        raise ValueError("필터 덱에 있는 카드는 원래 덱으로 돌려놓은 뒤 이동해 주세요.")
+    result = []
+    for card in plan.keep:
+        if card.did != destination:
+            card = replace(card, did=destination, mod=updated_at(card.mod), usn=-1)
+            changed = db.execute(
+                "UPDATE cards SET did=?, mod=?, usn=-1 WHERE id=? AND nid=? AND odid=0",
+                (destination, card.mod, card.id, card.nid),
+            )
+            if changed.rowcount != 1:
+                raise ValueError("이동할 카드를 원본에서 찾을 수 없습니다.")
+        result.append(card)
+    return result
+
+
+def sync_cards(db: sqlite3.Connection, package: DeckPackage, updated_at: Callable[[int], int]) -> None:
     """Reconcile only after clones have real IDs and all notes have their final type."""
     index = package.card_index
     timestamp = datetime.now().timestamp()
@@ -197,24 +241,35 @@ def sync_cards(db: sqlite3.Connection, package: DeckPackage) -> None:
     position = start = _next_position(db, modern)
     expected = index.by_note.copy()
     verified: set[Path] = set()
+    deleted = package.deleted_note_ids
+    if deleted and any(not deleted.isdisjoint(ids) for ids in package.note_ids.values()):
+        raise ValueError("삭제할 노트가 아직 작업본에 남아 있어 저장을 중단했습니다.")
+    for nid in deleted:
+        removed = expected.pop(nid, [])
+        _check_recovery(package, removed, verified)
+        _delete_cards(db, nid, removed, graves="graves" in tables)
+        if nid not in index.rows or db.execute("DELETE FROM notes WHERE id=?", (nid,)).rowcount != 1:
+            raise ValueError("삭제할 노트를 원본에서 찾을 수 없습니다.")
+        if "graves" in tables:
+            db.execute("INSERT OR IGNORE INTO graves(oid,type,usn) VALUES (?,1,-1)", (nid,))
+        package.note_guids.pop(nid, None)
     for item in package.note_types:
         if not item.templates and item.notes:
             raise ValueError("노트가 있는 유형에는 카드 템플릿이 필요합니다.")
         if item.is_cloze and len(item.templates) != 1:
             raise ValueError("빈칸 채우기 유형에는 템플릿을 하나만 사용할 수 있습니다.")
+        if any(not 0 <= pos < len(item.notes) for pos in item.moved_decks):
+            raise ValueError("덱 이동 대상 노트가 변경되었습니다.")
         for plan in plans(package, item, changes_only=True):
-            if not plan.add and not plan.remove:
+            destination = item.moved_decks.get(plan.pos)
+            if not plan.add and not plan.remove and destination is None:
                 continue
             if plan.nid is None:
                 raise ValueError("카드를 연결할 노트 ID가 없습니다.")
+            if destination is not None:
+                plan.keep = _move_cards(db, index, plan, destination, updated_at)
             _check_recovery(package, plan.remove, verified)
-            for card in plan.remove:
-                if card.reviews:
-                    db.execute("DELETE FROM revlog WHERE cid=?", (card.id,))
-                if db.execute("DELETE FROM cards WHERE id=? AND nid=?", (card.id, plan.nid)).rowcount != 1:
-                    raise ValueError("제거할 카드를 원본에서 찾을 수 없습니다.")
-                if "graves" in tables:
-                    db.execute("INSERT OR IGNORE INTO graves(oid,type,usn) VALUES (?,0,-1)", (card.id,))
+            _delete_cards(db, plan.nid, plan.remove, graves="graves" in tables)
             siblings = plan.keep or plan.remove
             home = (
                 min(siblings, key=lambda c: c.ordinal).home if siblings else item.copy_decks.get(plan.pos, default_deck)
@@ -226,6 +281,8 @@ def sync_cards(db: sqlite3.Connection, package: DeckPackage) -> None:
             for ordinal in plan.add:
                 override = item.deck_overrides.get(ordinal)
                 deck = override if override in index.decks and not item.is_cloze else home
+                if destination is not None:
+                    deck = destination
                 last_id += 1
                 db.execute(_INSERT, (last_id, plan.nid, deck, ordinal, now, due))
                 plan.keep.append(
@@ -236,4 +293,4 @@ def sync_cards(db: sqlite3.Connection, package: DeckPackage) -> None:
         _store_position(db, modern, position, now)
     # Only the isolated writer receives the expected result. Reopening the
     # candidate must reproduce every card column and review count before commit.
-    package.card_index = CardIndex(by_note=expected)
+    package.card_index = CardIndex(by_note=expected, decks=index.decks)

@@ -11,8 +11,11 @@ from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
 
-from .card_sync import card_counts
+from .bulk_edit import destination_decks
+from .edit_history import BulkHistory
+from .card_sync import plans
 from .models import DeckPackage, NoteType
+from .organization import deck_names
 
 
 @dataclass(slots=True)
@@ -22,6 +25,7 @@ class BackendState:
     package: DeckPackage | None = None
     selected_note_type_id: str | None = None
     requires_save_as: bool = False
+    bulk: BulkHistory = dataclass_field(default_factory=BulkHistory)
     preview_token: str = dataclass_field(default_factory=lambda: secrets.token_urlsafe(32))
 
     def activate(self, package: DeckPackage, *, requires_save_as: bool, selected_index: int = 0) -> None:
@@ -29,6 +33,7 @@ class BackendState:
         selected = package.note_types[selected_index].id if package.note_types else None
         previous = self.package
         self.package = package
+        self.bulk = BulkHistory()
         self.requires_save_as = requires_save_as
         self.selected_note_type_id = selected
         self.preview_token = secrets.token_urlsafe(32)
@@ -38,6 +43,7 @@ class BackendState:
     def close(self) -> None:
         _cleanup_ephemeral_package(self.package)
         self.package = None
+        self.bulk = BulkHistory()
         self.selected_note_type_id = None
         self.requires_save_as = False
 
@@ -56,7 +62,9 @@ class BackendState:
         package = self.package
         if package is None:
             return None
+        selected = next((item for item in package.note_types if item.id == self.selected_note_type_id), None)
         return {
+            "bulk_history": self.bulk.status(package, selected) if selected else {},
             "source": str(package.source),
             "source_name": package.display_name or package.source.name,
             "media_count": len(package.media),
@@ -75,8 +83,17 @@ Workspace = Annotated[BackendState, Depends(get_workspace)]
 
 
 def _note_type_data(note_type: NoteType, package: DeckPackage) -> dict:
-    total, blank = card_counts(package, note_type)
+    total = blank = 0
+    decks = []
+    tags = package.note_tags.get(note_type.id, [])
+    for plan in plans(package, note_type):
+        total += len(plan.keep) + len(plan.add)
+        blank += plan.blank
+        decks.append(deck_names(package, note_type, plan))
     return {
+        "decks": destination_decks(package, note_type),
+        "row_decks": decks,
+        "tags": [tags[pos].split() if pos < len(tags) else [] for pos in range(len(note_type.notes))],
         "is_cloze": note_type.is_cloze,
         "card_count": total,
         "blank_card_count": blank,

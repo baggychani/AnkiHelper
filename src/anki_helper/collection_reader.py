@@ -21,13 +21,14 @@ def _unicase(left: str, right: str) -> int:
 
 def _read_notes(connection: sqlite3.Connection, package: DeckPackage) -> None:
     """Populate aligned note values, IDs and tags in a single ordered pass."""
-    try:
-        rows = connection.execute("SELECT id, mid, flds, tags FROM notes ORDER BY id")
-    except sqlite3.OperationalError:
-        # Older collections and minimal exports may have no tags column.
-        rows = connection.execute("SELECT id, mid, flds, '' FROM notes ORDER BY id")
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(notes)")}
+    tags_column = "tags" if "tags" in columns else "''"
+    guid_column = "guid" if "guid" in columns else "''"
+    rows = connection.execute(f"SELECT id, mid, flds, {tags_column}, {guid_column} FROM notes ORDER BY id")
     by_id = {item.id: item for item in package.note_types}
-    for note_id, type_id, fields, tags in rows:
+    for note_id, type_id, fields, tags, guid in rows:
+        if guid:
+            package.note_guids[int(note_id)] = str(guid)
         key = str(int(type_id))
         if key in by_id:
             by_id[key].notes.append(str(fields).split("\x1f"))

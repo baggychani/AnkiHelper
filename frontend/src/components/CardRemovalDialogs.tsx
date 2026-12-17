@@ -5,14 +5,15 @@ import { Dialog } from './Dialog'
 import { Modal } from './Modal'
 
 export type CardRemovalPrompt = {
-  action: 'move' | 'design'
+  action: 'move' | 'design' | 'delete'
   detail: CardRemoval
   decide: (approved: boolean) => void
 }
 
 export function CardRemovalDialog({ action, detail, decide }: CardRemovalPrompt) {
   return <Modal
-    title={action === 'move' ? '노트를 옮기면 카드가 삭제됩니다' : '디자인을 가져오면 카드가 삭제됩니다'}
+    title={action === 'delete' ? `노트 ${detail.notes?.toLocaleString()}개를 삭제할까요?`
+      : action === 'move' ? '노트를 옮기면 카드가 삭제됩니다' : '디자인을 가져오면 카드가 삭제됩니다'}
     description={<>
       <ul className="space-y-1 rounded-xl bg-amber-50 p-3 text-amber-950">
         <li>삭제할 카드 {detail.cards.toLocaleString()}개</li>
@@ -25,10 +26,11 @@ export function CardRemovalDialog({ action, detail, decide }: CardRemovalPrompt)
           {detail.templates.map((name, index) => <li key={index}>{name}</li>)}
         </ul>
       </>}
-      <p className="mt-3 text-slate-700">계속하면 변경 직전의 전체 작업본을 이 컴퓨터에 별도 APKG 복구본으로 저장한 뒤 카드를 삭제합니다.</p>
+      {detail.backup !== false && <p className="mt-3 text-slate-700">계속하면 변경 직전의 전체 작업본을 이 컴퓨터에 별도 APKG 복구본으로 저장한 뒤 카드를 삭제합니다.</p>}
+      {action === 'delete' && <p className="mt-3 text-slate-700">저장 전에는 Ctrl+Z로 복원할 수 있습니다. 수정한 APKG를 Anki에 다시 가져와도 기존 컬렉션의 노트는 자동으로 삭제되지 않습니다.</p>}
     </>}
     tone="danger"
-    confirmLabel={action === 'move' ? '카드 삭제 후 노트 이동' : '카드 삭제 후 디자인 적용'}
+    confirmLabel={action === 'delete' ? '노트 삭제' : action === 'move' ? '카드 삭제 후 노트 이동' : '카드 삭제 후 디자인 적용'}
     onCancel={() => decide(false)}
     onConfirm={() => decide(true)}
   />

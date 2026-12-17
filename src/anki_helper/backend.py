@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from . import api_design, api_media, api_notes, api_packages, api_tables
+from . import api_bulk, api_design, api_media, api_notes, api_packages, api_tables
 from .api_workspace import BackendState
 
 
@@ -101,6 +101,7 @@ def create_app() -> FastAPI:
 
     app.include_router(api_packages.router)
     app.include_router(api_tables.router)
+    app.include_router(api_bulk.router)
     app.include_router(api_media.router)
     app.include_router(api_notes.router)
     app.include_router(api_design.router)

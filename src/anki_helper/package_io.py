@@ -166,8 +166,18 @@ def _verify_snapshot(expected: DeckPackage, saved: DeckPackage) -> None:
             or any(rows.get(nid) != values for nid, values in zip(actual_ids, by_id[item.id].notes))
         ):
             raise ValueError(f"저장 결과의 노트 ID 또는 내용이 작업본과 다릅니다: {item.name}")
+        tags = expected.note_tags.get(item.id, [])
+        for pos, nid in enumerate(ids):
+            tag_text = tags[pos].strip() if pos < len(tags) else ""
+            if saved.card_index.rows[nid][2] != tag_text:
+                raise ValueError(f"저장 결과의 노트 태그가 작업본과 다릅니다: {item.name}")
+    destinations = expected.new_deck_ids.union(*(item.moved_decks.values() for item in expected.note_types))
+    if any(saved.card_index.decks.get(did) != expected.card_index.decks[did] for did in destinations):
+        raise ValueError("저장 결과의 덱 이름이 작업본과 다릅니다.")
     if set(saved.note_ids) - set(by_id):
         raise ValueError("유형을 찾을 수 없는 노트가 있어 저장을 중단했습니다.")
+    if any(saved.note_guids.get(nid) != guid for nid, guid in expected.note_guids.items()):
+        raise ValueError("저장 결과의 노트 GUID가 원본과 다릅니다.")
     if expected.card_index.by_note != saved.card_index.by_note:
         raise ValueError("저장 결과의 카드 ID, 학습 일정 또는 복습 기록 수가 예상과 달라 저장을 중단했습니다.")
     saved.note_types = [by_id[item.id] for item in expected.note_types]
@@ -186,6 +196,7 @@ def _snapshot_workspace(package: DeckPackage, target: Path) -> DeckPackage:
         package,
         note_types=[replace(item) for item in package.note_types],
         note_ids=package.note_ids.copy(),
+        note_guids=package.note_guids.copy(),
         note_tags=package.note_tags.copy(),
         removed_note_type_ids=package.removed_note_type_ids.copy(),
     )
@@ -257,8 +268,8 @@ def save_apkg(
     return target, backup_path
 
 
-def _save_card_recovery(package: DeckPackage, card_ids: list[int]) -> None:
-    if not card_ids:
+def _save_card_recovery(package: DeckPackage, card_ids: list[int], *, deleting_notes: bool = False) -> None:
+    if not card_ids and not deleting_notes:
         return
     # The previous APKG on disk may not include current edits, or may be an
     # ephemeral workbook. Save a verified pre-change snapshot outside rotation.
@@ -268,6 +279,11 @@ def _save_card_recovery(package: DeckPackage, card_ids: list[int]) -> None:
     except (OSError, ValueError, ApkgReadError, sqlite3.DatabaseError, zipfile.BadZipFile) as exc:
         raise ValueError(f"카드 제거 전 복구본을 만들 수 없어 작업을 중단했습니다. {exc}") from exc
     assert saved.source_revision is not None
-    package.card_recoveries.update({cid: (path, saved.source_revision) for cid in card_ids})
+    # A note may already have lost siblings in a pending template change.
+    # Preserve their earlier recovery, since the new snapshot cannot restore them.
+    present = {card.id for cards in saved.card_index.by_note.values() for card in cards}
+    if any(cid not in present and cid not in package.card_recoveries for cid in card_ids):
+        raise ValueError("제거할 카드가 복구본에 포함되지 않아 작업을 중단했습니다.")
+    package.card_recoveries.update({cid: (path, saved.source_revision) for cid in card_ids if cid in present})
     package.recovery_path = path
     package.confirmation_nonce = uuid4().hex

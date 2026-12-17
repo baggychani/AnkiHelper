@@ -47,6 +47,7 @@ class CardIndex:
     rows: dict[int, tuple[str, tuple[str, ...], str]] = dataclass_field(default_factory=dict)
     layouts: dict[str, tuple] = dataclass_field(default_factory=dict)
     decks: dict[int, str] = dataclass_field(default_factory=dict)
+    filtered_decks: set[int] = dataclass_field(default_factory=set)
     original_blanks: dict[int, int] = dataclass_field(default_factory=dict)
 
 
@@ -96,6 +97,10 @@ class NoteType:
     # Unsaved copies have no note or card IDs. Keep only their home deck by row.
     copy_decks: dict[int, int] = dataclass_field(default_factory=dict)
     original_stock_kind: int | None = None
+    # Keep new rows identifiable even when several copies are exported before the first save.
+    pending_guids: dict[int, str] = dataclass_field(default_factory=dict)
+    # An explicit move covers every existing or newly generated card for this row.
+    moved_decks: dict[int, int] = dataclass_field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -124,3 +129,8 @@ class DeckPackage:
     media_order: list[tuple[str, str]] = dataclass_field(default_factory=list, repr=False, compare=False)
     media_payloads: dict[str, bytes] = dataclass_field(default_factory=dict, repr=False, compare=False)
     media_etags: dict[str, str] = dataclass_field(default_factory=dict, repr=False, compare=False)
+    note_guids: dict[int, str] = dataclass_field(default_factory=dict)
+    # Only explicit row deletions may remove original notes from the archive.
+    deleted_note_ids: set[int] = dataclass_field(default_factory=set)
+    # New normal deck names live in card_index.decks alongside existing destinations.
+    new_deck_ids: set[int] = dataclass_field(default_factory=set)

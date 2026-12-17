@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, StrictInt
 
 from .api_workspace import Workspace
+from .card_sync import plans
 from .note_editing import (
     CardRemovalRequired,
     append_field,
@@ -22,6 +23,7 @@ from .note_editing import (
     set_note_field,
     summarize_field,
 )
+from .organization import deck_names
 from .templates import validate_field_name
 
 router = APIRouter()
@@ -179,19 +181,28 @@ def update_note_field(
         raise HTTPException(status_code=404, detail="필드를 찾지 못했습니다.")
     if "\x1f" in patch.value:
         raise HTTPException(status_code=400, detail="Anki 필드 구분 문자는 입력할 수 없습니다.")
+    package = state.require_package()
+    previous = note_type.notes[note_index]
     deltas = set_note_field(
-        state.require_package(),
+        package,
         note_type,
         note_index,
         field_order,
         patch.value,
         calculate_deltas=compact,
     )
+    state.bulk.record_cell(package, note_type, note_index, previous)
     if deltas is None:
         return state.data() or {}
 
     card_delta, blank_delta = deltas
+    # A conditional sibling may have its own deck. Keep active deck filters in sync.
+    extra = {}
+    if note_type.deck_overrides:
+        plan = next(plans(package, note_type, only_row=note_index))
+        extra["row_decks"] = deck_names(package, note_type, plan)
     return {
+        **extra,
         "note_type_id": note_type_id,
         "note_index": note_index,
         "field_order": field_order,

@@ -375,6 +375,8 @@ def special_field_values(
             if not note_type.is_cloze and note_type.deck_overrides.get(ordinal) in package.card_index.decks:
                 home = note_type.deck_overrides[ordinal]
             deck = package.card_index.decks.get(home, deck)
+        if note_index in note_type.moved_decks:
+            deck = package.card_index.decks[note_type.moved_decks[note_index]]
     return {
         "Type": note_type.name,
         "Card": template.name,

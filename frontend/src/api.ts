@@ -1,6 +1,9 @@
 export type Field = { name: string; order: number; protected?: boolean }
 export type Template = { name: string; front: string; back: string }
 export type NoteType = {
+  decks?: { id: string; name: string }[]
+  tags?: string[][]
+  row_decks?: string[][]
   id: string
   name: string
   fields: Field[]
@@ -24,6 +27,7 @@ export type MediaHealth = {
   unindexed_entries: string[]
 }
 export type Workspace = {
+  bulk_history?: { undo: boolean; redo: boolean }
   source: string
   source_name: string
   media_count: number
@@ -34,6 +38,7 @@ export type Workspace = {
 }
 
 export type NoteFieldUpdate = {
+  row_decks?: string[]
   note_type_id: string
   note_index: number
   field_order: number
@@ -42,9 +47,18 @@ export type NoteFieldUpdate = {
   blank_delta: number
 }
 
+export type RowInput = {
+  action: 'add' | 'duplicate' | 'delete'
+  rows: number[]
+  values?: string[]
+  deck_id?: string
+}
+
 export type CardRemoval = {
   code: 'card_removal'
   token: string
+  notes?: number
+  backup?: boolean
   cards: number
   reviewed_cards: number
   reviews: number
@@ -75,6 +89,47 @@ export type TablePreview = {
   column_count: number
   omitted_empty_columns: number
   sample_rows: string[][]
+}
+
+export type PasteInput = { text: string; rows: number[]; column: number; allow_append: boolean }
+export type ToolInput = { kind: 'replace' | 'organize'; rows: number[]; scope: 'selected' | 'filtered' | 'all' }
+export type MatchMode = 'contains' | 'prefix' | 'suffix' | 'exact'
+export type ToolRequest = {
+  replace: { rows: number[]; column: number; find: string; replacement: string; mode: MatchMode; case_sensitive: boolean }
+} | {
+  organize: { rows: number[]; deck: string; add_tags: string[]; remove_tags: string[] }
+}
+export type BulkInput = { paste: PasteInput; deck_id?: string } | {
+  path: string
+  source_revision: string
+  sheet_name: string
+  first_row_is_header: boolean
+  mapping: Record<number, number>
+  keys: number[]
+  fill_only: number[]
+  allow_add: boolean
+  allow_update: boolean
+  clear_blanks: boolean
+  deck_id?: string
+}
+export type BulkPreview = {
+  token: string
+  moved_cards?: number
+  created_decks?: string[]
+  added: number
+  updated: number
+  unchanged: number
+  skipped: number
+  card_delta: number
+  blank_delta: number
+  changes: {
+    row: number
+    status: 'add' | 'update' | 'skip' | 'same'
+    reason: string
+    fields: { name: string; before: string; after: string }[]
+  }[]
+  total: number
+  width?: number
 }
 
 export type AnkiDesignInspection = {
@@ -158,6 +213,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   ready,
+  previewBulk: (id: string, input: BulkInput | ToolRequest) =>
+    request<BulkPreview>(`/api/note-types/${id}/bulk/preview`, { method: 'POST', body: JSON.stringify(input) }),
+  applyBulk: (id: string, token: string) =>
+    request<Workspace>(`/api/note-types/${id}/bulk/apply`, { method: 'POST', body: JSON.stringify({ token }) }),
+  editRows: (id: string, input: RowInput, confirmation_token?: string) =>
+    request<Workspace>(`/api/note-types/${id}/bulk/rows`, { method: 'POST', body: JSON.stringify({ ...input, confirmation_token }) }),
+  bulkHistory: (id: string, direction: 'undo' | 'redo') =>
+    request<Workspace>(`/api/note-types/${id}/bulk/${direction}`, { method: 'POST' }),
+  exportLinked: (id: string, path: string) =>
+    request<{ saved_to: string }>(`/api/note-types/${id}/bulk/export`, { method: 'POST', body: JSON.stringify({ path }) }),
   status: () => request<Workspace | null>('/api/workspace'),
   selectNoteType: (noteTypeId: string) =>
     request<Workspace>('/api/workspace/selected-note-type', {

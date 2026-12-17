@@ -12,6 +12,7 @@ import unicodedata
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime
+from itertools import count
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -28,6 +29,7 @@ from .apkg_codec import (
 from .card_generation import compile_rules
 from .card_sync import card_layout, sync_cards
 from .collection_reader import _unicase
+from .deck_writer import sync_decks_and_tags
 from .models import DeckPackage, Field, NoteType, Template
 from .templates import rewrite_template_fields
 
@@ -39,12 +41,11 @@ def write_collection(database_path: Path, package: DeckPackage) -> None:
         normalized = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notetypes'"
         ).fetchone()
+        sync_decks_and_tags(connection, package, normalized=bool(normalized))
         if normalized:
             _write_normalized_changes(connection, package)
         else:
             _write_legacy_changes(connection, package)
-        # Cloned types and newly inserted notes now have their final database IDs.
-        sync_cards(connection, package)
         connection.commit()
 
 
@@ -134,11 +135,14 @@ def _require_empty_type(connection: sqlite3.Connection, type_id: int) -> None:
         raise ValueError("제거할 노트 유형에 노트가 남아 있어 저장을 중단했습니다.")
 
 
-def _alloc_note_id(connection: sqlite3.Connection) -> int:
-    note_id = int(connection.execute("SELECT COALESCE(MAX(id), 0) FROM notes").fetchone()[0]) + 1
-    while connection.execute("SELECT 1 FROM notes WHERE id=?", (note_id,)).fetchone():
-        note_id += 1
-    return note_id
+def _new_note_ids(connection: sqlite3.Connection):
+    # Reserve IDs before deleting anything, including the previous highest row.
+    # On a later save that ID is only present in Anki's note tombstones.
+    highest = connection.execute("SELECT COALESCE(MAX(id), 0) FROM notes").fetchone()[0]
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='graves'").fetchone():
+        deleted = connection.execute("SELECT COALESCE(MAX(oid), 0) FROM graves WHERE type=1").fetchone()[0]
+        highest = max(highest, deleted)
+    yield from count(highest + 1)
 
 
 def _legacy_template_record(template: Template, index: int, base: dict[str, Any] | None) -> dict[str, Any]:
@@ -175,32 +179,41 @@ def _sync_note_rows(connection: sqlite3.Connection, package: DeckPackage, note_t
 
     # Unsaved copies can be interleaved with existing notes after a move.
     note_ids.extend([None] * (len(note_type.notes) - len(note_ids)))
+    new_ids = _new_note_ids(connection)
     for index, (nid, values) in enumerate(zip(note_ids, note_type.notes, strict=True)):
+        tag_text = tags[index].strip() if index < len(tags) else ""
+        padded_tags = f" {tag_text} " if tag_text else ""
         if nid is not None:
             original = package.card_index.rows.get(nid)
-            if original and original[0] == key and original[1] == tuple(values):
-                continue
-            connection.execute(
-                "UPDATE notes SET flds=?, mid=?, mod=updated_at(mod), usn=-1, sfld=?, csum=? WHERE id=?",
-                ("\x1f".join(values), type_id, *_note_metadata(values, note_type.sort_field), nid),
-            )
+            if not original or original[0] != key or original[1] != tuple(values):
+                connection.execute(
+                    "UPDATE notes SET flds=?, mid=?, mod=updated_at(mod), usn=-1, sfld=?, csum=?, "
+                    "tags=coalesce(?,tags) WHERE id=?",
+                    ("\x1f".join(values), type_id, *_note_metadata(values, note_type.sort_field),
+                     padded_tags if not original or original[2] != tag_text else None, nid),
+                )
+            elif original[2] != tag_text:
+                connection.execute(
+                    "UPDATE notes SET tags=?, mod=updated_at(mod), usn=-1 WHERE id=?", (padded_tags, nid),
+                )
             continue
-        nid = _alloc_note_id(connection)
-        tag_text = tags[index].strip() if index < len(tags) else ""
+        nid = next(new_ids)
+        guid = note_type.pending_guids.get(index) or uuid4().hex[:10]
         connection.execute(
             "INSERT INTO notes (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data) "
             "VALUES (?, ?, ?, ?, -1, ?, ?, ?, ?, 0, '')",
             (
                 nid,
-                uuid4().hex[:10],
+                guid,
                 type_id,
                 mod,
-                f" {tag_text} " if tag_text else "",
+                padded_tags,
                 "\x1f".join(values),
                 *_note_metadata(values, note_type.sort_field),
             ),
         )
         note_ids[index] = nid
+        package.note_guids[nid] = guid
     package.note_ids[key] = note_ids
 
 
@@ -288,6 +301,8 @@ def _write_legacy_changes(connection: sqlite3.Connection, package: DeckPackage) 
             model.update(updates, mod=clock.updated_at(int(model.get("mod") or 0)), usn=-1)
             changed = True
         _sync_note_rows(connection, package, item, int(item.id))
+    # Resolve deletions after assigning new IDs but before checking for empty types.
+    sync_cards(connection, package, clock.updated_at)
     _purge_removed_note_types_legacy(connection, package, models)
     if changed:
         connection.execute(
@@ -396,4 +411,5 @@ def _write_normalized_changes(connection: sqlite3.Connection, package: DeckPacka
                 (item.name, config, clock.updated_at(original[1]), type_id),
             )
         _sync_note_rows(connection, package, item, type_id)
+    sync_cards(connection, package, clock.updated_at)
     _purge_removed_note_types_normalized(connection, package)

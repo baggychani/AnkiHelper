@@ -13,6 +13,7 @@ from pydantic import BaseModel, StrictInt
 
 from .api_workspace import Workspace
 from .apkg_codec import ApkgReadError
+from .linked_xlsx import BASELINE_SHEET
 from .models import DeckPackage
 from .package_io import _file_revision, read_apkg
 from .project import MissingProjectSource, open_project
@@ -77,6 +78,10 @@ def _import_revision(source: Path, label: str, expected: str | None = None) -> I
 
 def _requested_table(source: Path, sheet_name: str | None) -> TablePreview:
     table = inspect_table_source(source, sheet_name)
+    if sheet_name is None and BASELINE_SHEET in table.sheet_names and table.selected_sheet != "노트":
+        table = inspect_table_source(source, "노트")
+    if table.selected_sheet == BASELINE_SHEET:
+        raise ValueError("편집용 엑셀의 관리 시트는 가져올 수 없습니다.")
     if sheet_name is not None and sheet_name != table.selected_sheet:
         raise ValueError("선택한 시트를 찾지 못했습니다. 파일을 다시 열어 시트를 확인해 주세요.")
     return table
@@ -174,6 +179,8 @@ def create_from_table(state: Workspace, payload: TableCreateRequest) -> dict:
     try:
         with _import_revision(source, "표 원본", payload.source_revision):
             table = _requested_table(source, payload.sheet_name)
+        if BASELINE_SHEET in table.sheet_names:
+            raise ValueError("편집용 엑셀은 원본 덱을 연 뒤 카드 데이터에서 ‘엑셀 반영’을 사용해 주세요.")
         # Column numbers refer to the preview after completely empty columns were dropped.
         width = max((len(row) for row in table.rows), default=0)
         rows = table.rows[1:] if payload.first_row_is_header else table.rows

@@ -349,6 +349,10 @@ def move_notes_between_types(
     offset = len(destination.notes)
     destination.copy_decks.update({offset + pos: did for pos, did in source.copy_decks.items()})
     source.copy_decks.clear()
+    destination.moved_decks.update({offset + pos: did for pos, did in source.moved_decks.items()})
+    source.moved_decks.clear()
+    destination.pending_guids.update({offset + pos: guid for pos, guid in source.pending_guids.items()})
+    source.pending_guids.clear()
     destination.notes.extend(rows)
     source.notes = []
     package.note_ids[source.id] = []
@@ -365,6 +369,8 @@ def save_as_note_type(package: DeckPackage, source: NoteType, name: str, *, move
         templates=deepcopy(source.templates),
         deck_overrides=source.deck_overrides.copy(),
         copy_decks=source.copy_decks.copy(),
+        moved_decks=source.moved_decks.copy(),
+        pending_guids=source.pending_guids.copy() if move_cards else {},
     )
     # An intermediate clone may only have a workspace UUID, not a database row.
     copied.source_id = source.source_id or source.id
@@ -373,6 +379,8 @@ def save_as_note_type(package: DeckPackage, source: NoteType, name: str, *, move
         package.note_tags.pop(source.id, None)
         source.notes = []
         source.copy_decks.clear()
+        source.moved_decks.clear()
+        source.pending_guids.clear()
         package.note_ids[copied.id] = package.note_ids.pop(source.id, [])
         package.note_ids[source.id] = []
     else:

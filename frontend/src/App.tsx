@@ -10,7 +10,7 @@ import {
   FileSpreadsheet, ListChecks, LoaderCircle, Music2, PanelLeft,
   Play, Plus, Save, Table2,
 } from 'lucide-react'
-import { api, CardRemovalError, type MediaKind, type TablePreview, type Workspace } from './api'
+import { api, CardRemovalError, type MediaKind, type RowInput, type TablePreview, type Workspace } from './api'
 import { CardRemovalDialog, RecoveryPathDialog, type CardRemovalPrompt } from './components/CardRemovalDialogs'
 import { DesignExportMissingDialog, DesignMediaConflictDialog } from './components/DesignFileDialogs'
 import { Dialog } from './components/Dialog'
@@ -18,6 +18,7 @@ import { FieldLinkDialog } from './components/FieldLinkDialog'
 import { ExitConfirmModal, Modal, UnsavedWorkModal, UpdateAvailableModal, type AvailableUpdate } from './components/Modal'
 import { SideAction } from './components/SideAction'
 import { SpreadsheetImportWizard } from './components/SpreadsheetImportWizard'
+import { useBulkEditing } from './components/useBulkEditing'
 import { Welcome } from './components/Welcome'
 import { designDraftSavedValue, designDraftsArePending, parseDesignDraftKey, renameDesignDraftMedia, type MediaChangedDetail } from './designDrafts'
 import { createCellEdits } from './cellEdits'
@@ -73,6 +74,7 @@ function App() {
   const [availableUpdate, setAvailableUpdate] = useState<AvailableUpdate | null>(null)
   const [designExportMissing, setDesignExportMissing] = useState<string[] | null>(null)
   const [importingDesign, setImportingDesign] = useState(false)
+  const [addNoteOpen, setAddNoteOpen] = useState(false)
   const [cardRemoval, setCardRemoval] = useState<CardRemovalPrompt | null>(null)
   const [recoveryPath, setRecoveryPath] = useState<string | null>(null)
   const [designImport, setDesignImport] = useState<{ path: string; fields: string[]; conflicts: string[]; step: 'map' | 'conflict'; mapping: Record<string, string> } | null>(null)
@@ -322,6 +324,16 @@ function App() {
     return flushDesignDrafts()
   }, [cellEdits, flushDesignDrafts])
 
+  const bulk = useBulkEditing({
+    selected: page === 'data' ? selected : undefined,
+    history: workspace?.bulk_history, busy: busy || addNoteOpen || !!recoveryPath, runFileAction, flushEdits, notify, onError: setError,
+    onChange: (next) => {
+      hydrate(next)
+      setDirty(true)
+      dispatchPreview({ type: 'reset' })
+    },
+  })
+
   const saveAll = useCallback(() => runFileAction(async () => {
     if (!(await flushEdits())) return false
     return persist()
@@ -331,11 +343,14 @@ function App() {
 
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && workspace && page !== 'design') { event.preventDefault(); void saveAll() }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && workspace && page !== 'design') {
+        event.preventDefault()
+        if (!addNoteOpen && !bulk.open && !recoveryPath) void saveAll()
+      }
     }
     window.addEventListener('keydown', shortcut)
     return () => window.removeEventListener('keydown', shortcut)
-  }, [page, saveAll, workspace])
+  }, [addNoteOpen, bulk.open, page, recoveryPath, saveAll, workspace])
 
   const exportFile = (kind: ExportKind, mediaType?: MediaKind, storedNames?: string[]) => runFileAction(async () => {
     if (!selected) return false
@@ -410,11 +425,12 @@ function App() {
         hydrate(next)
         setDirty(true)
         if (token && next.recovery_path) setRecoveryPath(next.recovery_path)
+        else if (action === 'delete') notify('선택한 노트를 삭제했습니다. Ctrl+Z로 되돌릴 수 있습니다.')
         else notify(moved === undefined ? '디자인을 가져왔습니다.' : `노트 ${moved.toLocaleString()}개를 옮겼습니다.`)
         return next
       } catch (caught) {
         if (!(caught instanceof CardRemovalError)) {
-          setError(caught instanceof Error ? caught.message : action === 'move' ? '노트를 옮기지 못했습니다.' : '디자인을 가져오지 못했습니다.')
+          setError(caught instanceof Error ? caught.message : '노트 변경을 반영하지 못했습니다.')
           return null
         }
         const approved = await new Promise<boolean>((decide) => setCardRemoval({ action, detail: caught.detail, decide }))
@@ -424,6 +440,27 @@ function App() {
       }
     }
   }
+
+  const editRows = (input: RowInput) => runFileAction(async () => {
+    if (!selected || !(await flushEdits())) return false
+    if (input.action === 'delete') {
+      const result = await applyCardChange('delete', async (token) => ({
+        workspace: await api.editRows(selected.id, input, token),
+      }))
+      if (result) dispatchPreview({ type: 'reset' })
+      return !!result
+    }
+    try {
+      hydrate(await api.editRows(selected.id, input))
+      dispatchPreview({ type: 'reset' })
+      setDirty(true)
+      notify(input.action === 'add' ? '새 노트를 추가했습니다.' : `노트 ${input.rows.length.toLocaleString()}개를 복제했습니다.`)
+      return true
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '노트를 추가하지 못했습니다.')
+      return false
+    }
+  })
 
   const moveNotes = (fromId: string, toId: string, mapping: Record<number, number>) => runFileAction(async () => {
     if (!(await flushEdits())) return false
@@ -540,12 +577,12 @@ function App() {
   }, [])
 
   const requestWork = useCallback((work: PendingWork) => {
-    if (busy || fileAction.current || tableImport || designImport || recoveryPath || pendingWork || exitPrompt) return
+    if (busy || fileAction.current || bulk.open || addNoteOpen || tableImport || designImport || recoveryPath || pendingWork || exitPrompt) return
     if (unsavedWork || cellEdits.hasChanges()) { setPendingWork(work); return }
     if (work.kind === 'open-path' && work.path) void openPackagePath(work.path)
     else if (work.kind === 'open-picker') void choosePackageNow()
     else void beginTableImport(work.path)
-  }, [beginTableImport, busy, cellEdits, choosePackageNow, designImport, exitPrompt, openPackagePath, pendingWork, recoveryPath, tableImport, unsavedWork])
+  }, [addNoteOpen, beginTableImport, bulk.open, busy, cellEdits, choosePackageNow, designImport, exitPrompt, openPackagePath, pendingWork, recoveryPath, tableImport, unsavedWork])
 
   const choosePackage = useCallback(() => requestWork({ kind: 'open-picker' }), [requestWork])
   const requestTableImport = useCallback(() => requestWork({ kind: 'table-picker' }), [requestWork])
@@ -607,18 +644,24 @@ function App() {
         const index = current.note_types.findIndex((item) => item.id === result.note_type_id)
         const type = current.note_types[index]
         const previous = type?.notes[result.note_index]
-        if (!previous) return current
+        if (!previous || previous[result.field_order] === result.value) return current
         const fields = previous.slice()
         while (fields.length < type.fields.length) fields.push('')
         fields[result.field_order] = result.value
         const notes = type.notes.slice()
         notes[result.note_index] = fields
         const updated = { ...type, notes }
+        if (type.row_decks && result.row_decks) {
+          updated.row_decks = type.row_decks.slice()
+          updated.row_decks[result.note_index] = result.row_decks
+        }
         if (type.card_count != null) updated.card_count = type.card_count + result.card_delta
         if (type.blank_card_count != null) updated.blank_card_count = type.blank_card_count + result.blank_delta
         const noteTypes = current.note_types.slice()
         noteTypes[index] = updated
-        return { ...current, note_types: noteTypes }
+        const bulk_history = current.selected_note_type_id === result.note_type_id
+          ? { undo: true, redo: false } : current.bulk_history
+        return { ...current, note_types: noteTypes, bulk_history }
       })
       setDirty(true)
       notify('셀 내용을 수정했습니다.')
@@ -665,15 +708,16 @@ function App() {
           </div>
           <div className="flex shrink-0 items-center gap-2">{workspace && <><button onClick={() => void saveAll()} disabled={busy || !canSave} className={`inline-flex h-9 items-center gap-2 rounded-xl px-3 text-xs font-semibold transition lg:h-10 lg:px-4 ${canSave ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-500/20' : 'border border-slate-200 bg-white text-slate-400'}`}>{busy ? <LoaderCircle className="animate-spin" size={16} /> : <Save size={16} />}{canSave ? '저장' : '저장됨'}<span className="hidden text-[10px] opacity-65 lg:inline">Ctrl+S</span></button><div ref={newWorkMenuRef} className="relative"><button onClick={() => setNewWorkMenuOpen((open) => !open)} disabled={busy} className="inline-flex h-9 items-center gap-2 rounded-xl bg-[#11182a] px-3 text-xs font-semibold text-white transition hover:bg-[#202b45] lg:h-10 lg:px-4"><Plus size={16} /><span>새 작업</span><ChevronDown size={14} className={`transition ${newWorkMenuOpen ? 'rotate-180' : ''}`} /></button>{newWorkMenuOpen && <div className="absolute right-0 top-[calc(100%+8px)] z-[75] w-64 overflow-hidden rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xl"><button onClick={() => { setNewWorkMenuOpen(false); requestTableImport() }} className="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition hover:bg-indigo-50"><span className="grid h-9 w-9 place-items-center rounded-lg bg-indigo-100 text-indigo-600"><FileSpreadsheet size={17} /></span><span><b className="block text-sm text-slate-800">표 데이터에서 새 덱 만들기</b><small className="block pt-0.5 text-xs text-slate-500">Excel · CSV · TSV · TXT</small></span></button><button onClick={() => { setNewWorkMenuOpen(false); choosePackage() }} className="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition hover:bg-slate-50"><span className="grid h-9 w-9 place-items-center rounded-lg bg-slate-100 text-slate-600"><FolderOpen size={17} /></span><span><b className="block text-sm text-slate-800">기존 파일 불러오기</b><small className="block pt-0.5 text-xs text-slate-500">APKG · 편집 프로젝트</small></span></button></div>}</div></>}</div>
         </header>
-        <div className={`min-h-0 min-w-0 flex-1 px-3 ${page === 'data' ? 'flex flex-col' : ''} ${page === 'preview' ? 'pb-0' : 'pb-4'} ${!workspace || page === 'data' || page === 'design' || page === 'media' || page === 'preview' ? 'overflow-hidden' : 'overflow-y-auto'}`}>{!workspace ? <Welcome onOpen={choosePackage} busy={busy} dragActive={dragActive} /> : page === 'overview' ? <OverviewPage workspace={workspace} selected={selected} onPage={setPage} onSelect={(id) => { void selectNoteType(id) }} onDeleteNoteType={deleteNoteType} onMoveNotes={moveNotes} /> : page === 'data' ? <DataPage edits={cellEdits} noteType={selected} onUpdate={updateCell} /> : page === 'fields' ? <FieldsPage noteType={selected} onRename={async (order, name) => { await mutate(() => api.updateField(selected!.id, order, name)) }} onAdd={async (name) => { await mutate(() => api.addField(selected!.id, name)) }} onDelete={async (order, expectedName) => { await mutate(() => api.deleteField(selected!.id, order, expectedName)) }} onReorder={async (order, newOrder) => { await mutate(() => api.reorderField(selected!.id, order, newOrder)) }} onMove={async (order, destination, mode) => { const result = await api.moveFieldContents(selected!.id, order, destination, mode); hydrate(result.workspace); setDirty(true); notify(`${result.changed.toLocaleString()}개 노트에서 내용을 이동했습니다.`); return result.changed }} onClone={async (name) => { await mutate(async () => { const next = await api.cloneNoteType(selected!.id, name, true); setPage('overview'); return next }, '노트와 카드를 새 유형으로 옮겼습니다. 저장하면 APKG에 반영됩니다.') }} /> : page === 'media' ? <MediaPage key={mediaRevision} saving={busy} onExport={(mediaType) => exportFile('media', mediaType)} onExportSelected={(storedNames) => exportFile('media', undefined, storedNames)} notify={notify} /> : page === 'design' ? <DesignPage noteType={selected} index={templateIndex} setIndex={setTemplateIndex} drafts={designDrafts} setDrafts={setDesignDrafts} onSave={(mode, value) => mutate(() => mode === 'css' ? api.updateCss(selected!.id, value) : api.updateTemplate(selected!.id, templateIndex, { [mode]: value }), '카드 디자인을 적용했습니다.')} onImportDesign={() => void importAnkiDesign()} notify={notify} /> : <PreviewPage noteType={selected} templateIndex={templateIndex} previewState={previewState} previewHtml={activePreviewHtml} onSide={(side) => dispatchPreview({ type: 'select-side', side })} onNavigate={(delta) => dispatchPreview({ type: 'navigate', delta, total: selected?.notes.length ?? 0 })} clozeCards={clozeCards} onCloze={(ordinal) => dispatchPreview({ type: 'select-cloze', ordinal })} />}</div>
+        <div className={`min-h-0 min-w-0 flex-1 px-3 ${page === 'data' ? 'flex flex-col' : ''} ${page === 'preview' ? 'pb-0' : 'pb-4'} ${!workspace || page === 'data' || page === 'design' || page === 'media' || page === 'preview' ? 'overflow-hidden' : 'overflow-y-auto'}`}>{!workspace ? <Welcome onOpen={choosePackage} busy={busy} dragActive={dragActive} /> : page === 'overview' ? <OverviewPage workspace={workspace} selected={selected} onPage={setPage} onSelect={(id) => { void selectNoteType(id) }} onDeleteNoteType={deleteNoteType} onMoveNotes={moveNotes} /> : page === 'data' ? <DataPage onTools={bulk.onTools} onRows={editRows} onAddOpenChange={setAddNoteOpen} busy={busy} actions={bulk.actions} onPasteRange={bulk.onPasteRange} edits={cellEdits} noteType={selected} onUpdate={updateCell} /> : page === 'fields' ? <FieldsPage noteType={selected} onRename={async (order, name) => { await mutate(() => api.updateField(selected!.id, order, name)) }} onAdd={async (name) => { await mutate(() => api.addField(selected!.id, name)) }} onDelete={async (order, expectedName) => { await mutate(() => api.deleteField(selected!.id, order, expectedName)) }} onReorder={async (order, newOrder) => { await mutate(() => api.reorderField(selected!.id, order, newOrder)) }} onMove={async (order, destination, mode) => { const result = await api.moveFieldContents(selected!.id, order, destination, mode); hydrate(result.workspace); setDirty(true); notify(`${result.changed.toLocaleString()}개 노트에서 내용을 이동했습니다.`); return result.changed }} onClone={async (name) => { await mutate(async () => { const next = await api.cloneNoteType(selected!.id, name, true); setPage('overview'); return next }, '노트와 카드를 새 유형으로 옮겼습니다. 저장하면 APKG에 반영됩니다.') }} /> : page === 'media' ? <MediaPage key={mediaRevision} saving={busy} onExport={(mediaType) => exportFile('media', mediaType)} onExportSelected={(storedNames) => exportFile('media', undefined, storedNames)} notify={notify} /> : page === 'design' ? <DesignPage noteType={selected} index={templateIndex} setIndex={setTemplateIndex} drafts={designDrafts} setDrafts={setDesignDrafts} onSave={(mode, value) => mutate(() => mode === 'css' ? api.updateCss(selected!.id, value) : api.updateTemplate(selected!.id, templateIndex, { [mode]: value }), '카드 디자인을 적용했습니다.')} onImportDesign={() => void importAnkiDesign()} notify={notify} /> : <PreviewPage noteType={selected} templateIndex={templateIndex} previewState={previewState} previewHtml={activePreviewHtml} onSide={(side) => dispatchPreview({ type: 'select-side', side })} onNavigate={(delta) => dispatchPreview({ type: 'navigate', delta, total: selected?.notes.length ?? 0 })} clozeCards={clozeCards} onCloze={(ordinal) => dispatchPreview({ type: 'select-cloze', ordinal })} />}</div>
       </section>
     </div>
     {toast && <div className={`fixed bottom-7 left-1/2 z-[70] -translate-x-1/2 rounded-xl bg-[#0b1426] px-5 py-3 text-sm font-semibold text-white shadow-2xl ring-1 ring-white/10 transition-opacity duration-300 ${toastVisible ? 'opacity-100' : 'opacity-0'}`}><span className="mr-2 text-emerald-400">✓</span>{toast}</div>}
     {error && <Modal title="작업을 완료하지 못했습니다" description={error} tone="danger" confirmLabel="확인" onConfirm={() => setError('')} />}
     {pendingWork && !error && <UnsavedWorkModal busy={busy} onCancel={() => setPendingWork(null)} onSave={() => void continuePendingWork(true)} onDiscard={() => void continuePendingWork(false)} />}
+    {bulk.dialog}
     {tableImport && <SpreadsheetImportWizard initial={tableImport.preview} onCancel={() => setTableImport(null)} onSheetChange={(sheet) => api.inspectTable(tableImport.path, sheet)} onCreate={async (payload) => { setBusy(true); setError(''); try { replaceWorkspace(await api.createFromTable({ path: tableImport.path, ...payload }), true); setTableImport(null); notify('새 덱 초안을 만들었습니다. 저장 위치를 선택해 주세요.'); } finally { setBusy(false); } }} />}
-    {availableUpdate && !busy && !error && !pendingWork && !tableImport && !designImport && !recoveryPath && !exitPrompt && <UpdateAvailableModal update={availableUpdate} onDismiss={() => setAvailableUpdate(null)} onOpen={async () => { setAvailableUpdate(null); try { await openUrl(availableUpdate.url) } catch { setError('업데이트 페이지를 열지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.') } }} />}
-    {exitPrompt && !error && !cardRemoval && !importingDesign && !recoveryPath && <ExitConfirmModal busy={busy} dirty={unsavedWork} onSave={async () => { if (await saveAll()) await confirmExit() }} onCancel={() => setExitPrompt(false)} onConfirm={() => void confirmExit()} />}
+    {availableUpdate && !bulk.open && !busy && !error && !pendingWork && !tableImport && !designImport && !recoveryPath && !exitPrompt && <UpdateAvailableModal update={availableUpdate} onDismiss={() => setAvailableUpdate(null)} onOpen={async () => { setAvailableUpdate(null); try { await openUrl(availableUpdate.url) } catch { setError('업데이트 페이지를 열지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.') } }} />}
+    {exitPrompt && !addNoteOpen && !bulk.open && !error && !cardRemoval && !importingDesign && !recoveryPath && <ExitConfirmModal busy={busy} dirty={unsavedWork} onSave={async () => { if (await saveAll()) await confirmExit() }} onCancel={() => setExitPrompt(false)} onConfirm={() => void confirmExit()} />}
     {designExportMissing && <DesignExportMissingDialog names={designExportMissing} onCancel={() => setDesignExportMissing(null)} onContinue={() => void finishAnkiDesignExport()} />}
     {designImport?.step === 'map' && <FieldLinkDialog sources={designImport.fields} destinations={selected?.fields.map((field) => field.name) ?? []} onCancel={() => setDesignImport(null)} onApply={(mapping) => { if (designImport.conflicts.length) setDesignImport({ ...designImport, step: 'conflict', mapping }); else void runDesignImport(() => applyImportedDesign(designImport.path, mapping, false)) }} />}
     {designImport?.step === 'conflict' && <DesignMediaConflictDialog names={designImport.conflicts} onCancel={() => setDesignImport(null)} onKeep={() => void runDesignImport(() => applyImportedDesign(designImport.path, designImport.mapping, false))} onOverwrite={() => void runDesignImport(() => applyImportedDesign(designImport.path, designImport.mapping, true))} />}
