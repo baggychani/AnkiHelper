@@ -3,6 +3,7 @@ import { FileSpreadsheet, FolderOpen, LoaderCircle } from 'lucide-react'
 import wand from '../assets/welcome-wand.webp'
 import wandStill from '../assets/welcome-wand-still.webp'
 
+const WELCOME_AURORA_ENABLED = false
 const WELCOME_POINTER_TRACKING_ENABLED = false
 
 function WelcomeWand() {
@@ -93,7 +94,7 @@ export function Welcome({ onOpen, busy, dragActive }: { onOpen: () => void; busy
       onPointerMove={(event) => setPointerTarget(event.clientX, event.clientY)}
       onPointerLeave={resetPointer}
     >
-      <div aria-hidden className="welcome-ambient pointer-events-none absolute inset-0" />
+      {WELCOME_AURORA_ENABLED && <div aria-hidden className="welcome-ambient pointer-events-none absolute inset-0" />}
       <div aria-hidden className="welcome-aurora-pointer pointer-events-none absolute inset-0" />
       <div aria-hidden className="welcome-glow-orb pointer-events-none absolute" />
       <div aria-hidden className="welcome-mesh pointer-events-none absolute inset-0" />
