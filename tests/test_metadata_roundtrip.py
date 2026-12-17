@@ -36,6 +36,29 @@ def _records(path, name, type_id):
 
 @unittest.skipUnless(find_spec("anki"), "optional Anki engine not installed")
 class MetadataRoundTripTests(unittest.TestCase):
+    def test_preview_uses_the_selected_cards_actual_deck_flag_and_tags(self):
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "preview.apkg"
+                with _collection() as col:
+                    note = _add(col, REVERSED, ["sun", "해"])
+                    note.tags = ["lesson1", "vocab"]
+                    col.update_note(note)
+                    col.db.execute("UPDATE cards SET flags=2 WHERE nid=? AND ord=0", note.id)
+                    col.db.execute(
+                        "UPDATE cards SET did=?, flags=5 WHERE nid=? AND ord=1", col.decks.id("Lang::B"), note.id,
+                    )
+                    _export(col, path, legacy)
+                with TestClient(backend.app) as client:
+                    ws = client.post("/api/packages/open", json={"path": str(path)}).json()
+                    item = next(t for t in ws["note_types"] if t["name"] == REVERSED)
+                    url = "/api/note-types/" + item["id"]
+                    fields = "{{Deck}} | {{Subdeck}} | {{CardFlag}} | {{Tags}}"
+                    for index, deck, flag in [(0, "A", 2), (1, "B", 5)]:
+                        client.patch(f"{url}/templates/{index}", json={"front": fields}).raise_for_status()
+                        preview = client.get(f"{url}/preview?template_index={index}").json()["html"]
+                        self.assertIn(f"Lang::{deck} | {deck} | flag{flag} | lesson1 vocab", preview)
+
     def test_sort_values_and_first_field_checksums_match_anki(self):
         with _collection() as col:
             for value in (
