@@ -12,6 +12,7 @@ import tempfile
 import shutil
 import unicodedata
 import zlib
+from collections import Counter, deque
 from copy import deepcopy
 from datetime import datetime
 import zipfile
@@ -1221,6 +1222,121 @@ def inspect_table_source(path: str | Path, sheet_name: str | None = None) -> Tab
     return TablePreview(source.name, extension.lstrip("."), ["데이터"], "데이터", rows, omitted)
 
 
+_TABLE_SCRIPT_TOKEN = re.compile(
+    r"""(?P<quote>["'`])(?P<value>(?:\\.|(?!\1).)*)(?P=quote)|//[^\r\n]*""", re.DOTALL
+)
+
+
+def _table_media_values(markup: str) -> list[tuple[str, bool]]:
+    """Exclude commented references and fragments of computed JS filenames."""
+    markup = re.sub(r"<!--.*?-->|/\*.*?\*/", "", markup, flags=re.DOTALL)
+    values = _markup_media_values(markup, scan_scripts=False)
+    for script in SCRIPT_CONTENT.finditer(markup):
+        body = script.group("body")
+        for token in _TABLE_SCRIPT_TOKEN.finditer(body):
+            value = token.group("value")
+            if not value:
+                continue
+            left, right = token.span()
+            while left and body[left - 1].isspace():
+                left -= 1
+            while right < len(body) and body[right].isspace():
+                right += 1
+            if (left and body[left - 1] == "+") or body.startswith("+", right):
+                continue
+            values.append((value, True))
+    # A single video tag can depend on both a source and a poster.
+    for video in re.finditer(r"<video\b[^>]*>", markup, re.IGNORECASE):
+        for attr in re.finditer(r"""\s(?:src|poster)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""", video[0], re.IGNORECASE):
+            values.append((next(value for value in attr.groups() if value), False))
+    return values
+
+
+def _copy_table_media(
+    output: zipfile.ZipFile,
+    source: DeckPackage,
+    model: dict[str, Any],
+    rows: list[list[str]],
+) -> dict[str, str]:
+    """Follow local references from the new cards only, without scanning old notes."""
+    if not source.media:
+        return {}
+    _check_source_revision(source)
+    by_name: dict[str, list[str]] = {}
+    for stored, name in source.media.items():
+        by_name.setdefault(name, []).append(stored)
+
+    pending: deque[str] = deque()
+    selected: dict[str, str] = {}
+    columns = {field["name"]: field["ord"] for field in model["flds"]}
+
+    def enqueue(raw: str, script: bool) -> None:
+        # A remote URL or subdirectory must never select a private file with
+        # the same basename. Anki stores all media in a single flat directory.
+        url = html.unescape(raw).strip().split("?", 1)[0].split("#", 1)[0]
+        name = unquote(url).removeprefix("./")
+        if not name or any(token in name for token in ("/", "\\", ":", "{{", "${")):
+            return
+        if script and not (name.startswith("_") or Path(name).suffix.casefold() in MEDIA_FILE_EXTENSIONS):
+            return
+        matches = by_name.get(name)
+        if not matches:
+            return
+        if len(matches) != 1:
+            raise ValueError(f"원본에 같은 이름의 미디어가 여러 개 있습니다: {name}")
+        if not _media_is_available(source, matches[0]):
+            return
+        key = unicodedata.normalize("NFC", name).casefold()
+        if key in selected:
+            if selected[key] != name:
+                raise ValueError(f"새 덱에서 미디어 파일 이름이 겹칩니다: {selected[key]}, {name}")
+            return
+        selected[key] = name
+        pending.append(name)
+
+    def collect(markup: str, *, expand_fields: bool = False) -> None:
+        # Match complete literal filenames in scripts. Never evaluate scripts
+        # or guess files from prefixes, patterns or unreferenced '_' assets.
+        for raw, script in _table_media_values(markup):
+            if expand_fields and "{{" in raw:
+                tokens = FIELD_TOKEN.findall(raw)
+                if tokens and all(token.strip() in columns for token in tokens):
+                    for row in rows:
+                        enqueue(FIELD_TOKEN.sub(lambda m: row[columns[m.group(1).strip()]], raw), script)
+            else:
+                enqueue(raw, script)
+
+    collect(model["css"])
+    for template in model["tmpls"]:
+        collect(template["qfmt"], expand_fields=True)
+        collect(template["afmt"], expand_fields=True)
+    for row in rows:
+        for value in row:
+            if "<" in value or "[" in value or "(" in value or "@" in value:
+                collect(value)
+
+    index: dict[str, str] = {}
+    with zipfile.ZipFile(source.source) as archive:
+        members = Counter(archive.namelist())
+        while pending:
+            name = pending.popleft()
+            stored = by_name[name][0]
+            if stored not in source.pending_media and members[stored] != 1:
+                raise ValueError(f"원본에서 미디어 파일을 구분할 수 없습니다: {name}")
+            payload = _media_bytes(source, stored, archive)
+            number = str(len(index))
+            output.writestr(number, payload)
+            index[number] = name
+            # Follow only reachable text dependencies. The selected-name set
+            # breaks cycles and the queue keeps binary media out of memory.
+            suffix = Path(name).suffix.casefold()
+            if suffix in {".css", ".js", ".mjs", ".html", ".htm", ".svg"}:
+                text = payload.decode("utf-8-sig", errors="replace")
+                collect(f"<script>{text}</script>" if suffix in {".js", ".mjs"} else text)
+    _check_source_revision(source)
+    return index
+
+
 def create_package_from_table(
     fields: list[str],
     rows: list[list[str]],
@@ -1320,16 +1436,14 @@ def create_package_from_table(
             connection.close()
         with zipfile.ZipFile(temporary.name, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.write(database, "collection.anki2")
-            template_media = media_items(template_package) if template_package else []
-            media = {item["stored_name"]: item["name"] for item in template_media}
+            media = _copy_table_media(archive, template_package, model, values) if template_package else {}
             archive.writestr("media", json.dumps(media, ensure_ascii=False))
-            if template_package and template_media:
-                with zipfile.ZipFile(template_package.source) as source_archive:
-                    for item in template_media:
-                        archive.writestr(item["stored_name"], _media_bytes(template_package, item["stored_name"], source_archive))
+        package = read_apkg(temporary.name)
+    except Exception:
+        Path(temporary.name).unlink(missing_ok=True)
+        raise
     finally:
         database.unlink(missing_ok=True)
-    package = read_apkg(temporary.name)
     package.display_name = f"{deck_name}.apkg"
     return package
 
@@ -2150,7 +2264,7 @@ def media_reference_filename(value: str) -> str | None:
     return name if name and name not in {".", ".."} else None
 
 
-def _markup_media_values(markup: str) -> list[tuple[str, bool]]:
+def _markup_media_values(markup: str, *, scan_scripts: bool = True) -> list[tuple[str, bool]]:
     values = [(match.group(1), False) for match in SOUND_REFERENCE.finditer(markup)]
     for pattern in (HTML_MEDIA_ATTRIBUTE, HTML_STYLESHEET_HREF, HTML_SRCSET, CSS_URL_REFERENCE, CSS_IMPORT_REFERENCE):
         for match in pattern.finditer(markup):
@@ -2160,8 +2274,9 @@ def _markup_media_values(markup: str) -> list[tuple[str, bool]]:
                     values.extend((candidate.strip().split()[0], False) for candidate in value.split(",") if candidate.strip())
                 else:
                     values.append((value, False))
-    for script in SCRIPT_CONTENT.finditer(markup):
-        values.extend((match.group("value"), True) for match in SCRIPT_STRING.finditer(script.group("body")))
+    if scan_scripts:
+        for script in SCRIPT_CONTENT.finditer(markup):
+            values.extend((match.group("value"), True) for match in SCRIPT_STRING.finditer(script.group("body")))
     return values
 
 

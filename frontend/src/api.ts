@@ -24,6 +24,7 @@ export type Workspace = {
 
 export type TablePreview = {
   source_name: string
+  source_revision?: string
   kind: 'xlsx' | 'csv' | 'tsv' | 'txt'
   sheet_names: string[]
   selected_sheet: string
@@ -42,7 +43,23 @@ export type AnkiDesignInspection = {
   current_fields: string[]
 }
 export type SourceNoteType = { id: string; name: string; fields: Field[]; template_count: number }
-export type NoteTypeSource = { source_name: string; note_types: SourceNoteType[] }
+export type NoteTypeSource = { source_name: string; source_revision?: string; note_types: SourceNoteType[] }
+
+export type TableCreateOptions = {
+  sourceRevision?: string
+  sheetName?: string
+  firstRowIsHeader: boolean
+  fieldNames: string[]
+  deckName: string
+  noteTypeName: string
+  frontField: number
+  backField: number
+  templateSourcePath?: string
+  templateSourceRevision?: string
+  templateNoteTypeId?: string
+  fieldMapping?: Record<number, number>
+  includedColumns?: number[]
+}
 
 const base = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8765'
 const API_TOKEN_HEADER = 'X-Anki-Helper-Token'
@@ -108,23 +125,11 @@ export const api = {
     request<TablePreview>('/api/tables/inspect', { method: 'POST', body: JSON.stringify({ path, sheet_name: sheetName ?? null }) }),
   inspectNoteTypeSource: (path: string) =>
     request<NoteTypeSource>('/api/note-types/source', { method: 'POST', body: JSON.stringify({ path }) }),
-  createFromTable: (payload: {
-    path: string
-    sheetName?: string
-    firstRowIsHeader: boolean
-    fieldNames: string[]
-    deckName: string
-    noteTypeName: string
-    frontField: number
-    backField: number
-    templateSourcePath?: string
-    templateNoteTypeId?: string
-    fieldMapping?: Record<number, number>
-    includedColumns?: number[]
-  }) => request<Workspace>('/api/tables/create', {
+  createFromTable: (payload: TableCreateOptions & { path: string }) => request<Workspace>('/api/tables/create', {
     method: 'POST',
     body: JSON.stringify({
       path: payload.path,
+      source_revision: payload.sourceRevision,
       sheet_name: payload.sheetName ?? null,
       first_row_is_header: payload.firstRowIsHeader,
       field_names: payload.fieldNames,
@@ -133,6 +138,7 @@ export const api = {
       front_field: payload.frontField,
       back_field: payload.backField,
       template_source_path: payload.templateSourcePath ?? null,
+      template_source_revision: payload.templateSourceRevision,
       template_note_type_id: payload.templateNoteTypeId ?? null,
       field_mapping: payload.fieldMapping ? Object.fromEntries(Object.entries(payload.fieldMapping).map(([source, destination]) => [String(source), destination])) : null,
       included_columns: payload.includedColumns ?? null,

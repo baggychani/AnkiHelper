@@ -6,7 +6,8 @@ the installed desktop UI and the existing APKG parsing/export domain code.
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager
 import asyncio
 import os
 import tempfile
@@ -28,7 +29,7 @@ from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 from starlette.background import BackgroundTask
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -37,9 +38,11 @@ from .anki_package import (
     DeckPackage,
     Field,
     NoteType,
+    TablePreview,
     Template,
     SCRIPT_CONTENT,
     SCRIPT_STRING,
+    _file_revision,
     ankidesign_media_conflicts,
     apply_ankidesign,
     design_media_lists,
@@ -395,17 +398,19 @@ class TableInspectRequest(BaseModel):
 
 class TableCreateRequest(BaseModel):
     path: str
+    source_revision: str | None = None
     sheet_name: str | None = None
     first_row_is_header: bool = False
     field_names: list[str]
     deck_name: str = "새 덱"
     note_type_name: str = "기본"
-    front_field: int = 0
-    back_field: int = 1
+    front_field: StrictInt = 0
+    back_field: StrictInt = 1
     template_source_path: str | None = None
+    template_source_revision: str | None = None
     template_note_type_id: str | None = None
-    field_mapping: dict[str, int] | None = None
-    included_columns: list[int] | None = None
+    field_mapping: dict[str, StrictInt] | None = None
+    included_columns: list[StrictInt] | None = None
 
 
 class NoteTypeSourceRequest(BaseModel):
@@ -794,17 +799,40 @@ def open_package(payload: OpenPackageRequest) -> dict:
     return _workspace_data(state) or {}
 
 
+@contextmanager
+def _import_revision(source: Path, label: str, expected: str | None = None) -> Iterator[str]:
+    """Check both ends of the read, including for a project ZIP before extraction."""
+    revision = _file_revision(source)
+    # Keep large file IDs and nanosecond timestamps out of JavaScript numbers.
+    token = ":".join(map(str, revision))
+    message = f"{label} 파일이 변경되었습니다. 파일을 다시 열어 열 연결을 확인해 주세요."
+    if expected is not None and token != expected:
+        raise HTTPException(status_code=409, detail=message)
+    yield token
+    if _file_revision(source) != revision:
+        raise HTTPException(status_code=409, detail=message)
+
+
+def _requested_table(source: Path, sheet_name: str | None) -> TablePreview:
+    table = inspect_table_source(source, sheet_name)
+    if sheet_name is not None and sheet_name != table.selected_sheet:
+        raise ValueError("선택한 시트를 찾지 못했습니다. 파일을 다시 열어 시트를 확인해 주세요.")
+    return table
+
+
 @app.post("/api/tables/inspect")
 def inspect_table(payload: TableInspectRequest) -> dict:
     source = Path(payload.path)
     if not source.is_file():
         raise HTTPException(status_code=400, detail="선택한 파일을 찾을 수 없습니다.")
     try:
-        table = inspect_table_source(source, payload.sheet_name)
-    except (OSError, ValueError) as exc:
+        with _import_revision(source, "표 원본") as revision:
+            table = _requested_table(source, payload.sheet_name)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "source_name": table.source_name,
+        "source_revision": revision,
         "kind": table.kind,
         "sheet_names": table.sheet_names,
         "selected_sheet": table.selected_sheet,
@@ -822,11 +850,18 @@ def inspect_note_type_source(payload: NoteTypeSourceRequest) -> dict:
         raise HTTPException(status_code=400, detail="선택한 파일을 찾을 수 없습니다.")
     temporary: Path | None = None
     try:
-        package, temporary = _read_note_type_source(source)
+        with _import_revision(source, "노트 유형 원본") as revision:
+            package, temporary = _read_note_type_source(source)
         return {
             "source_name": source.name,
+            "source_revision": revision,
             "note_types": [
-                {"id": item.id, "name": item.name, "fields": [asdict(field) for field in item.fields], "template_count": len(item.templates)}
+                {
+                    "id": item.id,
+                    "name": item.name,
+                    "fields": [asdict(field) for field in sorted(item.fields, key=lambda f: f.order)],
+                    "template_count": len(item.templates),
+                }
                 for item in package.note_types
             ],
         }
@@ -835,6 +870,23 @@ def inspect_note_type_source(payload: NoteTypeSourceRequest) -> dict:
     finally:
         if temporary:
             temporary.unlink(missing_ok=True)
+
+
+def _table_field_mapping(raw: dict[str, int] | None, width: int, field_count: int) -> dict[int, int]:
+    if not raw:
+        raise ValueError("엑셀 열과 노트 유형 필드를 하나 이상 연결해 주세요.")
+    mapping: dict[int, int] = {}
+    for key, target in raw.items():
+        # JSON object keys are strings. Reject aliases such as "01" and "1".
+        if not re.fullmatch(r"0|[1-9][0-9]*", key):
+            raise ValueError("엑셀 열 번호가 올바르지 않습니다.")
+        column = int(key)
+        if column >= width or not 0 <= target < field_count:
+            raise ValueError("시트 또는 노트 유형에 없는 열이나 필드가 연결되어 있습니다.")
+        mapping[column] = target
+    if len(set(mapping.values())) != len(mapping):
+        raise ValueError("여러 열을 같은 필드에 연결할 수 없습니다. 필드마다 사용할 열을 하나만 선택해 주세요.")
+    return mapping
 
 
 @app.post("/api/tables/create")
@@ -846,28 +898,41 @@ def create_from_table(payload: TableCreateRequest) -> dict:
     template_temporary: Path | None = None
     previous_package = state.package
     try:
-        table = inspect_table_source(source, payload.sheet_name)
+        with _import_revision(source, "표 원본", payload.source_revision):
+            table = _requested_table(source, payload.sheet_name)
+        # Column numbers refer to the preview after completely empty columns were dropped.
+        width = max((len(row) for row in table.rows), default=0)
         rows = table.rows[1:] if payload.first_row_is_header else table.rows
-        if payload.template_source_path and payload.template_note_type_id:
-            template_package, template_temporary = _read_note_type_source(payload.template_source_path)
+        if not width or not rows:
+            raise ValueError("선택한 시트에 가져올 데이터가 없습니다.")
+        if any(value is not None for value in (
+            payload.template_source_path, payload.template_source_revision, payload.template_note_type_id, payload.field_mapping,
+        )):
+            if not payload.template_source_path or not payload.template_note_type_id:
+                raise ValueError("연결할 노트 유형 원본 파일과 노트 유형을 모두 선택해 주세요.")
+            if payload.included_columns is not None:
+                raise ValueError("기존 노트 유형을 사용할 때는 필드 연결로 가져올 열을 지정해 주세요.")
+            if len(payload.field_names) != width:
+                raise ValueError("시트의 열 수가 미리보기와 다릅니다. 파일을 다시 열어 열 연결을 확인해 주세요.")
+            template_source = Path(payload.template_source_path)
+            with _import_revision(template_source, "노트 유형 원본", payload.template_source_revision):
+                template_package, template_temporary = _read_note_type_source(template_source)
             template = next((item for item in template_package.note_types if item.id == payload.template_note_type_id), None)
             if template is None:
                 raise ValueError("선택한 노트 유형을 원본 파일에서 찾지 못했습니다.")
-            try:
-                mapping = {int(source_order): int(destination_order) for source_order, destination_order in (payload.field_mapping or {}).items()}
-            except (TypeError, ValueError) as exc:
-                raise ValueError("필드 연결 정보가 올바르지 않습니다.") from exc
-            if not mapping:
-                raise ValueError("엑셀 열과 노트 유형 필드를 하나 이상 연결해 주세요.")
+            # Legacy models can list fields in a different order from their ord values.
+            fields = sorted(template.fields, key=lambda field: field.order)
+            if any(field.order != index for index, field in enumerate(fields)):
+                raise ValueError("원본 노트 유형의 필드 순서가 올바르지 않습니다.")
+            mapping = _table_field_mapping(payload.field_mapping, width, len(fields))
             mapped_rows = []
             for row in rows:
                 mapped = [""] * len(template.fields)
                 for source_order, destination_order in mapping.items():
-                    if 0 <= source_order < len(row) and 0 <= destination_order < len(mapped):
-                        mapped[destination_order] = row[source_order]
+                    mapped[destination_order] = row[source_order]
                 mapped_rows.append(mapped)
             package = create_package_from_table(
-                [field.name for field in template.fields],
+                [field.name for field in fields],
                 mapped_rows,
                 deck_name=payload.deck_name,
                 note_type_name=template.name,
@@ -877,9 +942,16 @@ def create_from_table(payload: TableCreateRequest) -> dict:
                 template_package=template_package,
             )
         else:
-            if payload.included_columns is not None:
-                selected_columns = payload.included_columns
-                rows = [[row[column] if 0 <= column < len(row) else "" for column in selected_columns] for row in rows]
+            selected_columns = payload.included_columns
+            if selected_columns is not None:
+                if not selected_columns or len(set(selected_columns)) != len(selected_columns):
+                    raise ValueError("가져올 열을 중복 없이 하나 이상 선택해 주세요.")
+                if any(not 0 <= column < width for column in selected_columns):
+                    raise ValueError("선택한 시트에 없는 열입니다. 열 선택을 다시 확인해 주세요.")
+            if len(payload.field_names) != (len(selected_columns) if selected_columns is not None else width):
+                raise ValueError("가져올 열 수와 필드 이름 수가 다릅니다. 열 선택을 다시 확인해 주세요.")
+            if selected_columns is not None:
+                rows = [[row[column] for column in selected_columns] for row in rows]
             package = create_package_from_table(
                 payload.field_names,
                 rows,

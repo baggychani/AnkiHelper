@@ -32,6 +32,39 @@ def _empty_collection():
 
 @unittest.skipUnless(find_spec("anki"), "optional Anki engine not installed")
 class AnkiRoundTripTests(unittest.TestCase):
+    def test_table_import_keeps_only_referenced_media_from_real_packages(self) -> None:
+        from anki.collection import ExportAnkiPackageOptions, ImportAnkiPackageRequest
+
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as root:
+                source = Path(root) / "template.apkg"
+                with _empty_collection() as col:
+                    for name in ("private.mp3", "chosen.mp3"):
+                        col.media.write_data(name, b"ID3-" + name.encode())
+                        note = col.new_note(col.models.by_name("Basic"))
+                        note.fields = [name, f"[sound:{name}]"]
+                        col.add_note(note, col.decks.id("Words"))
+                    col.export_anki_package(
+                        out_path=str(source), limit=None,
+                        options=ExportAnkiPackageOptions(legacy=legacy, with_media=True),
+                    )
+                template = apkg.read_apkg(source)
+                self.assertCountEqual(template.media.values(), ["chosen.mp3", "private.mp3"])
+                package = apkg.create_package_from_table(
+                    ["Front", "Back"], [["new", "[sound:chosen.mp3]"]],
+                    deck_name="New", note_type_name="Basic", front_field=0, back_field=1,
+                    template=next(item for item in template.note_types if item.name == "Basic"),
+                    template_package=template,
+                )
+                self.addCleanup(package.source.unlink, missing_ok=True)
+                self.assertEqual(list(package.media.values()), ["chosen.mp3"])
+                with _empty_collection() as fresh:
+                    fresh.import_anki_package(ImportAnkiPackageRequest(package_path=str(package.source)))
+                    media = Path(fresh.media.dir())
+                    self.assertEqual(fresh.note_count(), 1)
+                    self.assertEqual((media / "chosen.mp3").read_bytes(), b"ID3-chosen.mp3")
+                    self.assertFalse((media / "private.mp3").exists())
+
     def test_reimport_preserves_unrelated_edits_and_review_history(self) -> None:
         from anki.collection import ExportAnkiPackageOptions, ImportAnkiPackageRequest
 

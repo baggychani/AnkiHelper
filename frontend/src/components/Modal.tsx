@@ -4,8 +4,8 @@ import { AlertTriangle, ArrowUpRight, Check, Download, LogOut, Save, Sparkles, X
 
 export type AvailableUpdate = { version: string; url: string }
 
-export function ExitConfirmModal({ dirty, onCancel, onConfirm }: { dirty: boolean; onCancel: () => void; onConfirm: () => void }) {
-  return <Dialog labelledBy="exit-title" describedBy="exit-description" onDismiss={onCancel} dismissOnBackdrop>
+export function ExitConfirmModal({ dirty, onCancel, onConfirm, onSave, busy = false }: { dirty: boolean; onSave?: () => void; busy?: boolean; onCancel: () => void; onConfirm: () => void }) {
+  return <Dialog labelledBy="exit-title" describedBy="exit-description" onDismiss={busy ? undefined : onCancel} dismissOnBackdrop>
     <div className="w-full max-w-md rounded-[24px] border border-white/75 bg-white p-6 shadow-[0_28px_80px_rgba(15,23,42,.32)]" onClick={(event) => event.stopPropagation()}>
       <div className="mb-4 grid h-11 w-11 place-items-center rounded-xl bg-[#151d31] text-white shadow-[0_10px_24px_rgba(15,23,42,.16)]"><LogOut size={20} /></div>
       <h3 id="exit-title" className="text-lg font-semibold tracking-[-.015em] text-slate-900">Anki Helper를 종료할까요?</h3>
@@ -19,9 +19,10 @@ export function ExitConfirmModal({ dirty, onCancel, onConfirm }: { dirty: boolea
           <p className="mt-1 text-xs leading-5 text-amber-900/70">지금 종료하면 마지막 저장 이후의 변경 내용은 복구할 수 없습니다.</p>
         </div>
       </div>}
-      <div className="mt-6 flex justify-end gap-2">
-        <button onClick={onCancel} className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-600 transition hover:border-slate-300 hover:bg-slate-50">취소</button>
-        <button onClick={onConfirm} className={`rounded-xl px-4 py-2.5 text-sm font-semibold text-white transition ${dirty ? 'bg-slate-800 hover:bg-slate-900' : 'bg-[#151d31] hover:bg-[#202b45]'}`}>{dirty ? '저장하지 않고 종료' : '종료'}</button>
+      <div className="mt-6 flex flex-wrap justify-end gap-2">
+        <button disabled={busy} onClick={onCancel} className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-600 transition hover:border-slate-300 hover:bg-slate-50">취소</button>
+        <button disabled={busy} onClick={onConfirm} className={`rounded-xl px-4 py-2.5 text-sm font-semibold text-white transition ${dirty ? 'bg-slate-800 hover:bg-slate-900' : 'bg-[#151d31] hover:bg-[#202b45]'}`}>{dirty ? '저장하지 않고 종료' : '종료'}</button>
+        {dirty && onSave && <button disabled={busy} onClick={onSave} className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50">저장 후 종료</button>}
       </div>
     </div>
   </Dialog>
@@ -53,8 +54,8 @@ export function UpdateAvailableModal({ update, onDismiss, onOpen }: { update: Av
   </Dialog>
 }
 
-export function UnsavedWorkModal({ onCancel, onSave, onDiscard }: { onCancel: () => void; onSave: () => void; onDiscard: () => void }) {
-  return <Dialog label="새 작업 시작" onDismiss={onCancel} dismissOnBackdrop><div className="w-full max-w-md rounded-[22px] border border-white/70 bg-white p-6 shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="mb-4 grid h-11 w-11 place-items-center rounded-xl bg-amber-100 text-amber-700"><Save size={20} /></div><h3 className="text-lg font-semibold text-slate-900">저장하지 않은 변경이 있습니다</h3><p className="mt-2 text-sm leading-6 text-slate-500">현재 작업을 저장한 뒤 새 작업을 시작하거나, 저장하지 않고 계속할 수 있습니다.</p><div className="mt-6 flex flex-wrap justify-end gap-2"><button onClick={onCancel} className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-600">취소</button><button onClick={onDiscard} className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700">저장하지 않고 계속</button><button onClick={onSave} className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white">저장 후 계속</button></div></div></Dialog>
+export function UnsavedWorkModal({ onCancel, onSave, onDiscard, busy = false }: { busy?: boolean; onCancel: () => void; onSave: () => void; onDiscard: () => void }) {
+  return <Dialog label="새 작업 시작" onDismiss={busy ? undefined : onCancel} dismissOnBackdrop><div className="w-full max-w-md rounded-[22px] border border-white/70 bg-white p-6 shadow-2xl" onClick={(event) => event.stopPropagation()}><div className="mb-4 grid h-11 w-11 place-items-center rounded-xl bg-amber-100 text-amber-700"><Save size={20} /></div><h3 className="text-lg font-semibold text-slate-900">저장하지 않은 변경이 있습니다</h3><p className="mt-2 text-sm leading-6 text-slate-500">현재 작업을 저장한 뒤 새 작업을 시작하거나, 저장하지 않고 계속할 수 있습니다.</p><div className="mt-6 flex flex-wrap justify-end gap-2"><button disabled={busy} onClick={onCancel} className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-600">취소</button><button disabled={busy} onClick={onDiscard} className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700">저장하지 않고 계속</button><button disabled={busy} onClick={onSave} className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white">저장 후 계속</button></div></div></Dialog>
 }
 
 export function Modal({ title, description, tone = 'normal', confirmLabel, onCancel, onConfirm }: { title: string; description: ReactNode; tone?: 'normal' | 'danger'; confirmLabel: string; onCancel?: () => void; onConfirm: () => void | Promise<void> }) {

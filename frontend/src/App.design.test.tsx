@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { save } from '@tauri-apps/plugin-dialog'
+import { open, save } from '@tauri-apps/plugin-dialog'
 import { writeFile } from '@tauri-apps/plugin-fs'
 import App from './App'
 import { codeValue, setCode } from '../test-utils/editor'
@@ -9,7 +9,7 @@ import { api, type Workspace } from './api'
 
 vi.mock('./api', () => ({ api: {
   ready: vi.fn().mockResolvedValue(undefined), status: vi.fn(),
-  media: vi.fn().mockResolvedValue([]), preview: vi.fn(), updateTemplate: vi.fn(), savePackage: vi.fn(),
+  media: vi.fn().mockResolvedValue([]), preview: vi.fn(), updateTemplate: vi.fn(), updateCss: vi.fn(), savePackage: vi.fn(),
   copyPackage: vi.fn(), exportUrl: vi.fn(),
 } }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }))
@@ -100,6 +100,43 @@ it('full save keeps its drafts and does not write the file if applying a draft f
   await screen.findByRole('dialog', { name: '작업을 완료하지 못했습니다' })
   expect(codeValue()).toBe(draft)
   expect(api.savePackage).not.toHaveBeenCalled()
+})
+
+it('persists only the latest common CSS after switching cards 1 → 2 → 1', async () => {
+  const file = structuredClone(initial)
+  file.note_types[0].templates.push({ name: 'Reverse', front: 'x', back: 'y' })
+  vi.mocked(api.status).mockResolvedValueOnce(file)
+  render(<App />)
+  await screen.findByTitle('audit.apkg')
+  navigate('design')
+  await screen.findByLabelText('카드 템플릿 코드')
+  fireEvent.click(screen.getByText('공통 CSS'))
+  setCode('first')
+  fireEvent.click(screen.getByText('Reverse'))
+  setCode('second')
+  fireEvent.click(screen.getByText('Card'))
+  setCode('latest')
+  const saved = structuredClone(file)
+  saved.note_types[0].css = 'latest'
+  vi.mocked(api.updateCss).mockResolvedValueOnce(saved)
+  vi.mocked(api.savePackage).mockResolvedValueOnce({ workspace: saved, saved_to: 'audit.apkg', backup: null })
+  fireEvent.click(screen.getByText('저장'))
+  await waitFor(() => expect(api.savePackage).toHaveBeenCalledOnce())
+  expect(api.updateCss).toHaveBeenCalledExactlyOnceWith('basic', 'latest')
+  expect(api.updateCss).toHaveBeenCalledBefore(vi.mocked(api.savePackage))
+  expect(codeValue()).toBe('latest')
+})
+
+it('keeps the current draft if the replacement picker is cancelled after choosing discard', async () => {
+  vi.mocked(open).mockResolvedValueOnce(null)
+  await edit()
+  fireEvent.click(screen.getByText('새 작업'))
+  fireEvent.click(screen.getByText('기존 파일 불러오기'))
+  fireEvent.click(screen.getByText('저장하지 않고 계속'))
+  await waitFor(() => expect(open).toHaveBeenCalled())
+  expect(codeValue()).toBe(draft)
+  expect(api.updateTemplate).not.toHaveBeenCalled()
+  expect(screen.getByText('저장')).toBeTruthy()
 })
 
 it('applies drafts to a backend APKG copy while keeping the source dirty', async () => {

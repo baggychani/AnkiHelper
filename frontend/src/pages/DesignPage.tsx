@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react'
 import { Check, Copy, FolderInput, RotateCcw, Save } from 'lucide-react'
 import { api, type NoteType } from '../api'
-import type { EditorMode } from '../designDrafts'
+import { designDraftKey, designDraftSavedValue, type EditorMode } from '../designDrafts'
 const CodeEditor = lazy(() => import('../components/CodeEditor').then((module) => ({ default: module.CodeEditor })))
 
 export function DesignPage({ noteType, index, setIndex, drafts, setDrafts, onSave, onImportDesign, notify }: {
@@ -17,9 +17,8 @@ export function DesignPage({ noteType, index, setIndex, drafts, setDrafts, onSav
   const [mode, setMode] = useState<EditorMode>('front')
   const [mediaNames, setMediaNames] = useState<string[]>([])
   const fieldNames = useMemo(() => noteType?.fields.map((field) => field.name) ?? [], [noteType?.fields])
-  const template = noteType?.templates[index]
-  const value = mode === 'css' ? noteType?.css ?? '' : template?.[mode] ?? ''
-  const draftKey = `${noteType?.id ?? ''}:${index}:${mode}`
+  const value = noteType ? designDraftSavedValue(noteType, index, mode) : ''
+  const draftKey = designDraftKey(noteType?.id ?? '', index, mode)
   const draft = drafts[draftKey] ?? value
   const changed = draft !== value
   const updateDraft = (nextValue: string) => setDrafts((current) => ({ ...current, [draftKey]: nextValue }))

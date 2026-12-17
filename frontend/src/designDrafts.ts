@@ -2,6 +2,11 @@ import type { NoteType, Workspace } from './api'
 
 export type EditorMode = 'front' | 'back' | 'css'
 
+export function designDraftKey(noteTypeId: string, index: number, mode: EditorMode) {
+  // CSS belongs to the note type. All templates must edit the same draft.
+  return `${noteTypeId}:${mode === 'css' ? 0 : index}:${mode}`
+}
+
 export type MediaChangedDetail = Workspace | {
   workspace: Workspace
   rename?: { old: string; new: string }

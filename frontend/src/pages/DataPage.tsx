@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, Image, Music2 } from 'lucide-react'
 import type { NoteType } from '../api'
+import { createCellEdits, type CellEdits } from '../cellEdits'
 
 function splitCellContent(value: string) {
   const mediaMatches = [...value.matchAll(/\[sound:([^\]]+)\]|<(img|audio|video)\b[^>]*\bsrc=["']([^"']+)["'][^>]*>(?:[\s\S]*?<\/\2>)?/gi)]
@@ -18,7 +19,8 @@ function splitCellContent(value: string) {
   return { text, media, filename: media[0]?.filename, isSound: media[0]?.isSound ?? false }
 }
 
-export function DataPage({ noteType, onUpdate }: { noteType?: NoteType; onUpdate: (row: number, fieldOrder: number, value: string) => Promise<void> }) {
+export function DataPage({ noteType, edits: sharedEdits, onUpdate }: { noteType?: NoteType; edits?: CellEdits; onUpdate: (row: number, fieldOrder: number, value: string) => Promise<void> }) {
+  const [edits] = useState(() => sharedEdits ?? createCellEdits())
   const columns = useMemo(() => {
     if (!noteType) return []
     return noteType.fields.map((field) => {
@@ -58,7 +60,7 @@ export function DataPage({ noteType, onUpdate }: { noteType?: NoteType; onUpdate
         <div role="row" className="sticky top-0 z-10 grid border-b border-slate-100 bg-slate-50" style={{ gridTemplateColumns: template }}>
           {noteType.fields.map((field) => <div role="columnheader" key={field.order} className="min-w-0 whitespace-nowrap px-4 py-3 text-xs font-bold text-slate-400">{field.name}</div>)}
         </div>
-        {noteType.notes.map((values, row) => <div role="row" key={row} className="grid border-b border-slate-100 last:border-b-0 hover:bg-indigo-50/30" style={{ gridTemplateColumns: template }}>{noteType.fields.map((field) => <div role="cell" key={field.order} className="min-w-0 px-2 py-2 text-sm text-slate-600"><DataValue row={row} fieldOrder={field.order} value={values[field.order]} onUpdate={onUpdate} /></div>)}</div>)}
+        {noteType.notes.map((values, row) => <div role="row" key={row} className="grid border-b border-slate-100 last:border-b-0 hover:bg-indigo-50/30" style={{ gridTemplateColumns: template }}>{noteType.fields.map((field) => <div role="cell" key={field.order} className="min-w-0 px-2 py-2 text-sm text-slate-600"><DataValue edits={edits} row={row} fieldOrder={field.order} value={values[field.order]} onUpdate={onUpdate} /></div>)}</div>)}
       </div>
     </div>
   </section>
@@ -71,24 +73,52 @@ function MediaChip({ filename, isSound }: { filename: string; isSound: boolean }
   </button>
 }
 
-function DataValue({ row, fieldOrder, value = '', onUpdate }: { row: number; fieldOrder: number; value?: string; onUpdate: (row: number, fieldOrder: number, value: string) => Promise<void> }) {
-  const [editing, setEditing] = useState(false)
-  const [draft, setDraft] = useState(value)
+function DataValue({ edits, row, fieldOrder, value = '', onUpdate }: { edits: CellEdits; row: number; fieldOrder: number; value?: string; onUpdate: (row: number, fieldOrder: number, value: string) => Promise<void> }) {
+  const key = row + ':' + fieldOrder
+  const [editing, setEditing] = useState(() => edits.get(key) !== undefined)
+  const [draft, setDraft] = useState(() => edits.get(key) ?? value)
   const [saving, setSaving] = useState(false)
   const skipBlur = useRef(false)
   useEffect(() => { if (!editing) setDraft(value) }, [value, editing])
   const { text, media } = splitCellContent(value)
 
-  const commit = async () => {
-    if (saving) return
-    if (draft === value) { setEditing(false); return }
-    setSaving(true)
-    try { await onUpdate(row, fieldOrder, draft); setEditing(false) }
-    catch { /* 상위 화면의 공통 오류 창에서 안내하고 편집 상태는 유지합니다. */ }
-    finally { setSaving(false) }
+  const change = (next: string) => {
+    setDraft(next)
+    if (next === value) {
+      edits.clear(key)
+      return
+    }
+    edits.stage(key, next, async () => {
+      setSaving(true)
+      try {
+        await onUpdate(row, fieldOrder, next)
+        setEditing(false)
+      } finally {
+        setSaving(false)
+      }
+    })
   }
 
-  if (editing) return <textarea autoFocus rows={Math.min(4, Math.max(1, draft.split('\n').length))} value={draft} onChange={(event) => setDraft(event.target.value)} onBlur={() => { if (skipBlur.current) { skipBlur.current = false; return } void commit() }} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.currentTarget.blur() } else if (event.key === 'Escape') { event.preventDefault(); skipBlur.current = true; setDraft(value); setEditing(false) } }} disabled={saving} className="min-h-9 w-full resize-none rounded-lg border border-indigo-300 bg-white px-2.5 py-2 text-sm leading-5 text-slate-700 outline-none ring-2 ring-indigo-100" />
+  if (editing) return <textarea autoFocus rows={Math.min(4, Math.max(1, draft.split('\n').length))}
+    value={draft} onChange={(event) => change(event.target.value)}
+    onBlur={() => {
+      if (skipBlur.current) { skipBlur.current = false; return }
+      if (edits.get(key) === undefined) setEditing(false)
+      else void edits.commit(key)
+    }}
+    onKeyDown={(event) => {
+      if (event.nativeEvent.isComposing || saving) return
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault()
+        event.currentTarget.blur()
+      } else if (event.key === 'Escape') {
+        event.preventDefault()
+        skipBlur.current = true
+        edits.clear(key)
+        setDraft(value)
+        setEditing(false)
+      }
+    }} disabled={saving} className="min-h-9 w-full resize-none rounded-lg border border-indigo-300 bg-white px-2.5 py-2 text-sm leading-5 text-slate-700 outline-none ring-2 ring-indigo-100" />
 
   if (media.length && !text) {
     return <div className="flex min-h-9 w-full flex-wrap gap-1.5">{media.map((item) => <MediaChip key={`${item.filename}-${item.isSound}`} filename={item.filename} isSound={item.isSound} />)}</div>
@@ -96,13 +126,13 @@ function DataValue({ row, fieldOrder, value = '', onUpdate }: { row: number; fie
 
   if (media.length && text) {
     return <div className="flex min-h-9 w-full flex-col gap-1.5 rounded-lg px-1.5 py-1.5 hover:bg-indigo-50">
-      <button onDoubleClick={() => setEditing(true)} title="더블클릭하여 수정" className="w-full text-left leading-5">
+      <button onDoubleClick={() => { skipBlur.current = false; setEditing(true) }} title="더블클릭하여 수정" className="w-full text-left leading-5">
         <span className="line-clamp-2 whitespace-pre-wrap text-slate-700">{text}</span>
       </button>
       <div className="flex flex-wrap gap-1.5">{media.map((item) => <MediaChip key={`${item.filename}-${item.isSound}`} filename={item.filename} isSound={item.isSound} />)}</div>
     </div>
   }
 
-  return <button onDoubleClick={() => setEditing(true)} title="더블클릭하여 수정" className="block min-h-9 w-full rounded-lg px-2.5 py-2 text-left leading-5 hover:bg-indigo-50">{value ? <span className="line-clamp-2 whitespace-pre-wrap">{value}</span> : <span className="text-slate-300">—</span>}</button>
+  return <button onDoubleClick={() => { skipBlur.current = false; setEditing(true) }} title="더블클릭하여 수정" className="block min-h-9 w-full rounded-lg px-2.5 py-2 text-left leading-5 hover:bg-indigo-50">{value ? <span className="line-clamp-2 whitespace-pre-wrap">{value}</span> : <span className="text-slate-300">—</span>}</button>
 }
 
