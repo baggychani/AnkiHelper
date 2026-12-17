@@ -14,7 +14,80 @@ const previewContentSecurityPolicy = [
 ].join('; ')
 
 export function buildPreviewAudioScript(): string {
-  return `<script>(()=>{let currentAudio=null,currentButton=null,currentBlobUrl=null,finishCurrent=null,loadGeneration=0;const mark=(button,active)=>{button.classList.toggle("playing",active);button.setAttribute("aria-pressed",String(active))};const cleanupBlob=()=>{if(currentBlobUrl){URL.revokeObjectURL(currentBlobUrl);currentBlobUrl=null}};const stopCurrent=()=>{if(currentAudio){currentAudio.pause();currentAudio.currentTime=0;currentAudio=null}if(currentButton){mark(currentButton,false);currentButton=null}cleanupBlob();if(finishCurrent){const finish=finishCurrent;finishCurrent=null;finish()}};const playButton=async(button,cancelToken)=>{const url=button.dataset.audio;if(!url||cancelToken.cancelled)return;const requestId=++loadGeneration;stopCurrent();try{const response=await fetch(url,{cache:"no-store"});if(cancelToken.cancelled||requestId!==loadGeneration)return;if(!response.ok)throw new Error(String(response.status));const bytes=await response.arrayBuffer();if(cancelToken.cancelled||requestId!==loadGeneration)return;const blobUrl=URL.createObjectURL(new Blob([bytes],{type:response.headers.get("content-type")||"application/octet-stream"}));if(cancelToken.cancelled||requestId!==loadGeneration){URL.revokeObjectURL(blobUrl);return}const audio=new Audio(blobUrl);audio.preload="auto";currentAudio=audio;currentButton=button;currentBlobUrl=blobUrl;await new Promise((resolve)=>{let settled=false;const finish=()=>{if(settled)return;settled=true;if(finishCurrent===finish)finishCurrent=null;mark(button,false);if(currentAudio===audio){currentAudio=null;currentButton=null;cleanupBlob()}resolve()};finishCurrent=finish;audio.onended=finish;audio.onerror=finish;audio.play().then(()=>mark(button,true)).catch(finish)})}catch{if(currentButton===button)stopCurrent();else mark(button,false)}};const buttons=[...document.querySelectorAll(".anki-audio")];const autoplayButtons=buttons.filter(button=>button.dataset.autoplay!=="false");let autoplayToken={cancelled:false};const startAutoplay=async()=>{const token={cancelled:false};autoplayToken=token;for(const button of autoplayButtons){if(token.cancelled)break;await playButton(button,token)}};buttons.forEach((button)=>{button.addEventListener("click",()=>{autoplayToken.cancelled=true;loadGeneration+=1;if(currentButton===button&&currentAudio&&!currentAudio.paused){stopCurrent();return}const token={cancelled:false};autoplayToken=token;void playButton(button,token)})});window.addEventListener("pagehide",()=>{autoplayToken.cancelled=true;loadGeneration+=1;stopCurrent()},{once:true});void startAutoplay()})()</script>`
+  // This script lives for the whole iframe session. An AbortController owns
+  // both the current fetch/playback and the rest of its autoplay queue.
+  return `<script>(()=>{
+    const qa = document.getElementById("qa");
+    let current = null;
+
+    const mark = (button, playing) => {
+      button.classList.toggle("playing", playing);
+      button.setAttribute("aria-pressed", String(playing));
+    };
+    const stop = () => {
+      if (current) current.controller.abort();
+      current = null;
+    };
+    const play = async (button, signal) => {
+      let blobUrl;
+      try {
+        const response = await fetch(button.dataset.audio, {cache: "no-store", signal});
+        if (signal.aborted || !response.ok) return;
+        const blob = await response.blob();
+        if (signal.aborted || !qa.contains(button)) return;
+        blobUrl = URL.createObjectURL(blob);
+        const audio = new Audio(blobUrl);
+        await new Promise((resolve) => {
+          let finished = false;
+          const finish = () => {
+            if (finished) return;
+            finished = true;
+            signal.removeEventListener("abort", finish);
+            audio.onended = audio.onerror = null;
+            if (!audio.paused) audio.pause();
+            mark(button, false);
+            resolve();
+          };
+          signal.addEventListener("abort", finish, {once: true});
+          audio.onended = audio.onerror = finish;
+          try {
+            audio.play().then(() => { if (!finished) mark(button, true); }, finish);
+          } catch { finish(); }
+        });
+      } catch {
+        // Missing assets and blocked autoplay must not disable later replays.
+      } finally {
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+      }
+    };
+    const start = async (buttons) => {
+      stop();
+      const queue = { controller: new AbortController(), button: null };
+      current = queue;
+      for (const button of buttons) {
+        if (current !== queue) break;
+        if (!button.dataset.audio || !qa.contains(button)) continue;
+        queue.button = button;
+        await play(button, queue.controller.signal);
+      }
+      if (current === queue) current = null;
+    };
+    const autoplay = () => {
+      const buttons = qa.querySelectorAll(".anki-audio[data-audio]");
+      // FrontSide buttons stay clickable on the answer without replaying it.
+      void start(Array.from(buttons).filter(button => button.dataset.autoplay !== "false"));
+    };
+    qa.addEventListener("click", event => {
+      const button = event.target.closest?.(".anki-audio[data-audio]");
+      if (!button || button.disabled) return;
+      if (current?.button === button) stop();
+      else void start([button]);
+    });
+    qa.addEventListener("ankihelper:before-content", stop);
+    qa.addEventListener("ankihelper:after-content", autoplay);
+    window.addEventListener("pagehide", stop);
+    autoplay();
+  })()</script>`
 }
 
 export type PreviewPlatform = 'desktop' | 'ankidroid'
@@ -96,9 +169,8 @@ export type PreviewLiveMessage = PreviewAppearanceMessage | PreviewContentMessag
  * a brand-new browsing context. Pushing new "qa" content into the *same*,
  * never-reloaded document keeps that storage intact, matching how Anki's own
  * webview flips a card in place rather than navigating to a new page.
- * The card HTML also re-injects the Storage polyfill on every flip; that
- * script reuses window.__ankiHelperCardState so it does not wipe the
- * previous side's values the way a fresh `srcdoc` document would.
+ * Subsequent cards refresh the media lookup table in place and keep the
+ * first document's storage, event handlers and media observer.
  */
 function buildLiveUpdateScript(): string {
   const documentJson = JSON.stringify(DOCUMENT_CLASSES)
@@ -106,7 +178,56 @@ function buildLiveUpdateScript(): string {
   const nightJson = JSON.stringify(NIGHT_CLASSES)
   const platformJson = JSON.stringify(ANKI_PLATFORM)
   const screenJson = JSON.stringify(PREVIEW_SCREEN)
-  return `<script>(()=>{const DOC=${documentJson};const BODY=${bodyJson};const NIGHT=${nightJson};const PLATFORM=${platformJson};const SCREEN=${screenJson};const union=(map)=>[...new Set(Object.values(map).flat())];const allDoc=union(DOC);const allBody=union(BODY);const allNight=union(NIGHT);const applyAppearance=(platform,nightMode)=>{const doc=DOC[platform]||DOC.desktop;const body=BODY[platform]||BODY.desktop;const night=nightMode?(NIGHT[platform]||NIGHT.desktop):[];const html=document.documentElement;html.classList.remove(...allDoc,...allNight);html.classList.add(...doc,...night);document.body.classList.remove(...allBody,...allNight);document.body.classList.add(...body,...night);try{const value=PLATFORM[platform];if(value)globalThis.ankiPlatform=value;else delete globalThis.ankiPlatform}catch(_error){}const screen=SCREEN[platform]||SCREEN.desktop;const meta=document.querySelector('meta[name="viewport"]');if(meta)meta.setAttribute("content","width="+screen.width+",initial-scale=1")};const applyContent=(html,templateIndex)=>{const qa=document.getElementById("qa");if(!qa)return;qa.innerHTML=html;qa.querySelectorAll("script").forEach((old)=>{const fresh=document.createElement("script");for(const attr of old.attributes)fresh.setAttribute(attr.name,attr.value);fresh.textContent=old.textContent;old.replaceWith(fresh)});document.body.className=document.body.className.replace(/\\bcard\\d+\\b/,"card"+(templateIndex+1))};window.addEventListener("message",(event)=>{const data=event.data;if(!data)return;if(data.type==="ankihelper:appearance")applyAppearance(data.platform,data.nightMode);else if(data.type==="ankihelper:content")applyContent(data.html,data.templateIndex)})})()</script>`
+  return `<script>(()=>{
+    const DOC = ${documentJson};
+    const BODY = ${bodyJson};
+    const NIGHT = ${nightJson};
+    const PLATFORM = ${platformJson};
+    const SCREEN = ${screenJson};
+    const union = map => [...new Set(Object.values(map).flat())];
+    const allDoc = union(DOC);
+    const allBody = union(BODY);
+    const allNight = union(NIGHT);
+    const applyAppearance = (platform, nightMode) => {
+      const doc = DOC[platform] || DOC.desktop;
+      const body = BODY[platform] || BODY.desktop;
+      const night = nightMode ? (NIGHT[platform] || NIGHT.desktop) : [];
+      const html = document.documentElement;
+      html.classList.remove(...allDoc, ...allNight);
+      html.classList.add(...doc, ...night);
+      document.body.classList.remove(...allBody, ...allNight);
+      document.body.classList.add(...body, ...night);
+      try {
+        const value = PLATFORM[platform];
+        if (value) globalThis.ankiPlatform = value;
+        else delete globalThis.ankiPlatform;
+      } catch {}
+      const screen = SCREEN[platform] || SCREEN.desktop;
+      const meta = document.querySelector('meta[name="viewport"]');
+      if (meta) meta.setAttribute("content", "width=" + screen.width + ",initial-scale=1");
+    };
+    const applyContent = (html, templateIndex) => {
+      const qa = document.getElementById("qa");
+      if (!qa) return;
+      qa.dispatchEvent(new Event("ankihelper:before-content"));
+      document.body.className = document.body.className.replace(/\\bcard\\d+\\b/, "card" + (templateIndex + 1));
+      qa.innerHTML = html;
+      qa.querySelectorAll("script").forEach(old => {
+        const fresh = document.createElement("script");
+        for (const attr of old.attributes) fresh.setAttribute(attr.name, attr.value);
+        fresh.textContent = old.textContent;
+        old.replaceWith(fresh);
+      });
+      qa.dispatchEvent(new Event("ankihelper:after-content"));
+    };
+    window.addEventListener("message", event => {
+      if (event.source !== window.parent) return;
+      const data = event.data;
+      if (!data) return;
+      if (data.type === "ankihelper:appearance") applyAppearance(data.platform, data.nightMode);
+      else if (data.type === "ankihelper:content" && typeof data.html === "string") applyContent(data.html, data.templateIndex);
+    });
+  })()</script>`
 }
 
 export function buildPreviewDocument(previewHtml: string, options: PreviewDocumentOptions = {}): string {

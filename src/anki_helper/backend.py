@@ -620,7 +620,7 @@ def _embed_preview_media(
         autoplay = " data-autoplay='false'" if match.group("autoplay") == "false" else ""
         return (
             "<button type='button' class='replay-button anki-audio sound' "
-            f"data-audio='{value}'{autoplay} aria-label='음성 재생'><span>{_replay_svg}</span></button>"
+            f"data-audio='{value}'{autoplay} aria-pressed='false' aria-label='음성 재생'><span>{_replay_svg}</span></button>"
         )
 
     def runtime_resolver(scope: str | None) -> str:
@@ -648,7 +648,13 @@ def _embed_preview_media(
                 urls[filename] = stylesheet_url(filename) or urls[filename]
         serialized = json.dumps(urls, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
         return f"""<script>(function(){{
-const assets={serialized};
+let assets={serialized};
+// The same iframe survives a flip. Keep one set of DOM hooks and one observer,
+// and replace the lookup table before the new card's own scripts execute.
+if(window.__ankiHelperUpdateAssets){{
+  window.__ankiHelperUpdateAssets(assets);
+  return;
+}}
 // Anki keeps Storage on the reviewer window while only #qa is replaced.
 // Reuse the same buckets when this script is injected again on a flip.
 const cardState=window.__ankiHelperCardState||(window.__ankiHelperCardState={{session:Object.create(null),local:Object.create(null)}});
@@ -725,20 +731,29 @@ const rewriteElement=element=>{{
   }}
   if(element.hasAttribute("style")){{const current=element.getAttribute("style");const next=resolveCss(current);if(next!==current)element.setAttribute("style",next);}}
   if(element instanceof HTMLStyleElement){{const next=resolveCss(element.textContent);if(next!==element.textContent)element.textContent=next;}}
-  element.querySelectorAll?.("[src],[srcset],[poster],[href],[style],style").forEach(rewriteElement);
+}};
+const rewriteTree=element=>{{
+  if(!(element instanceof Element))return;
+  rewriteElement(element);
+  element.querySelectorAll("[src],[srcset],[poster],[href],[style],style").forEach(rewriteElement);
 }};
 try{{
   new MutationObserver(records=>records.forEach(record=>{{
     if(record.type==="attributes")rewriteElement(record.target);
-    record.addedNodes.forEach(rewriteElement);
+    else if(record.target instanceof HTMLStyleElement)rewriteElement(record.target);
+    else record.addedNodes.forEach(rewriteTree);
   }})).observe(document.documentElement,{{childList:true,subtree:true,attributes:true,attributeFilter:["src","srcset","poster","href","style"]}});
 }}catch(_error){{}}
-try{{rewriteElement(document.documentElement);}}catch(_error){{}}
+try{{rewriteTree(document.documentElement);}}catch(_error){{}}
 try{{
   const originalFetch=window.fetch.bind(window);
   window.fetch=(input,...rest)=>originalFetch(typeof input==="string"?resolve(input):input instanceof URL?new URL(resolve(input.href)):input,...rest);
 }}catch(_error){{}}
 window.__ankiHelperResolveMediaUrl=resolve;
+window.__ankiHelperUpdateAssets=next=>{{
+  assets=next;
+  rewriteTree(document.getElementById("qa"));
+}};
 }})();</script>"""
 
     try:

@@ -41,11 +41,16 @@ export function PreviewPage({ noteType, templateIndex, previewState, previewHtml
   // flush them once the listener inside the iframe is actually attached.
   const iframeReadyRef = useRef(false)
   const pendingMessagesRef = useRef<PreviewLiveMessage[]>([])
+  const contentRef = useRef<{ noteTypeId: string; html: string; templateIndex: number } | null>(null)
   const [doc, setDoc] = useState<{ noteTypeId: string; html: string } | null>(null)
 
   const postToIframe = useCallback((message: PreviewLiveMessage) => {
     if (iframeReadyRef.current) iframeRef.current?.contentWindow?.postMessage(message, '*')
-    else pendingMessagesRef.current.push(message)
+    else {
+      // No need to replay intermediate sides if the iframe is still loading.
+      const pending = pendingMessagesRef.current.filter((item) => item.type !== message.type)
+      pendingMessagesRef.current = [...pending, message]
+    }
   }, [])
 
   const handleIframeLoad = useCallback(() => {
@@ -57,22 +62,20 @@ export function PreviewPage({ noteType, templateIndex, previewState, previewHtml
 
   useLayoutEffect(() => {
     if (previewHtml === null || !noteType) return
-    setDoc((current) => {
-      if (current && current.noteTypeId === noteType.id) {
-        // Same card/session as before: push the new front/back/note/cloze
-        // content into the *live* document instead of reloading the iframe,
-        // so any state a card script saved to session/localStorage (e.g. a
-        // randomly picked mascot that must match on both card sides) survives.
+    // State updaters can run more than once. Send each new revision only once
+    // so autoplay and card scripts do not run twice under React Strict Mode.
+    const previous = contentRef.current
+    contentRef.current = { noteTypeId: noteType.id, html: previewHtml, templateIndex }
+    if (previous?.noteTypeId === noteType.id) {
+      if (previous.html !== previewHtml || previous.templateIndex !== templateIndex) {
         postToIframe({ type: 'ankihelper:content', html: previewHtml, templateIndex })
-        return current
       }
-      // A genuinely different note type is a different CSS/script world, so
-      // starting it over with a fresh iframe (and thus fresh storage) is correct.
-      iframeReadyRef.current = false
-      pendingMessagesRef.current = []
-      appliedAppearanceRef.current = { platform, nightMode }
-      return { noteTypeId: noteType.id, html: buildPreviewDocument(previewHtml, { templateIndex, platform, nightMode }) }
-    })
+      return
+    }
+    iframeReadyRef.current = false
+    pendingMessagesRef.current = []
+    appliedAppearanceRef.current = { platform, nightMode }
+    setDoc({ noteTypeId: noteType.id, html: buildPreviewDocument(previewHtml, { templateIndex, platform, nightMode }) })
     // eslint-disable-next-line react-hooks/exhaustive-deps -- platform/nightMode intentionally excluded: they're only baked in for a brand-new doc above, and pushed live by the effect below otherwise
   }, [previewHtml, noteType?.id, templateIndex, postToIframe])
 

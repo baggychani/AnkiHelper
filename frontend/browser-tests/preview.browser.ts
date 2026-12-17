@@ -8,7 +8,10 @@ import { buildPreviewDocument } from '../src/previewAudio'
 const root = resolve(import.meta.dirname, '../..')
 const venv = resolve(root, process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python')
 const python = process.env.ANKI_HELPER_PYTHON || (existsSync(venv) ? venv : 'python')
-const fixture: { front: string; back: string; assetUrl: string; svg: string } = JSON.parse(execFileSync(
+const fixture: {
+  front: string; back: string; assetUrl: string; svg: string
+  question: string; answer: string; questionUrl: string; answerUrl: string; wav: string
+} = JSON.parse(execFileSync(
   python, [resolve(root, 'tests/preview_browser_fixture.py')],
   { encoding: 'utf8', env: { ...process.env, PYTHONPATH: resolve(root, 'src') } },
 ))
@@ -25,6 +28,10 @@ test.beforeAll(async () => {
       response.setHeader('Content-Type', 'image/svg+xml')
       response.setHeader('Access-Control-Allow-Origin', '*')
       response.end(fixture.svg)
+    } else if ([fixture.questionUrl, fixture.answerUrl].some(url => new URL(url).pathname === request.url)) {
+      response.setHeader('Content-Type', 'audio/wav')
+      response.setHeader('Access-Control-Allow-Origin', '*')
+      response.end(Buffer.from(fixture.wav, 'base64'))
     } else {
       response.writeHead(404).end()
     }
@@ -99,4 +106,82 @@ test('real front/back messages preserve storage and keep dynamic media working a
     }
     await expect(page.frameLocator('iframe').locator('#dynamic')).toHaveAttribute('src', fixture.assetUrl)
   }
+})
+
+test('100 flips keep one set of media hooks and update assets before each card script', async ({ page }) => {
+  const qa = page.frameLocator('iframe').locator('#qa')
+  await qa.evaluate(root => {
+    const hooks = () => [
+      window.fetch, Element.prototype.setAttribute, CSSStyleDeclaration.prototype.setProperty,
+      Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src')?.set,
+    ]
+    const original = hooks()
+    const observe = MutationObserver.prototype.observe
+    let extraObservers = 0
+    MutationObserver.prototype.observe = function (target, options) {
+      if (target === document.documentElement) extraObservers++
+      return observe.call(this, target, options)
+    }
+    let flips = 0
+    root.addEventListener('ankihelper:after-content', () => {
+      const side = root.querySelector<HTMLElement>('#side')
+      const image = root.querySelector<HTMLImageElement>('#dynamic')
+      if (side?.textContent !== (flips % 2 ? 'front' : 'back') || !image?.src.includes('/api/preview-media/')) {
+        throw new Error('Side or dynamic image missing after flip ' + flips)
+      }
+      if (extraObservers || !hooks().every((hook, i) => hook === original[i])) {
+        throw new Error('Stacked media resolver after flip ' + flips)
+      }
+      root.setAttribute('data-flips', String(++flips))
+    })
+  })
+  await page.locator('iframe').evaluate((iframe: HTMLIFrameElement, sides) => {
+    for (let i = 0; i < 100; i++) {
+      iframe.contentWindow!.postMessage({ type: 'ankihelper:content', html: sides[i % 2], templateIndex: 0 }, '*')
+    }
+  }, [fixture.back, fixture.front])
+  await expect(qa).toHaveAttribute('data-flips', '100', { timeout: 15000 })
+  await expect(qa.locator('#side')).toHaveAttribute('data-fetched', 'true')
+  await expect(qa.locator('#dynamic')).toHaveCount(1)
+  await qa.evaluate(root => {
+    root.insertAdjacentHTML('beforeend', '<div><div><img id="late" src="badge.svg"></div></div>')
+  })
+  await expect(qa.locator('#late')).toHaveAttribute('src', fixture.assetUrl)
+})
+
+test('flipped cards play real WAVs once and FrontSide remains manually replayable', async ({ page }) => {
+  const qa = page.frameLocator('iframe').locator('#qa')
+  const requests: string[] = []
+  page.on('request', request => {
+    if ([fixture.questionUrl, fixture.answerUrl].includes(request.url())) requests.push(request.url())
+  })
+  await qa.evaluate(root => {
+    const nativePlay = HTMLMediaElement.prototype.play
+    let started = 0
+    let ended = 0
+    HTMLMediaElement.prototype.play = function () {
+      this.muted = true
+      this.addEventListener('playing', () => root.setAttribute('data-started', String(++started)), { once: true })
+      this.addEventListener('ended', () => root.setAttribute('data-ended', String(++ended)), { once: true })
+      return nativePlay.call(this)
+    }
+  })
+  // A real user gesture in the opaque frame lets Chromium grant autoplay.
+  await qa.locator('#side').click()
+  const show = (html: string) => page.locator('iframe').evaluate((iframe: HTMLIFrameElement, content) => {
+    iframe.contentWindow!.postMessage({ type: 'ankihelper:content', html: content, templateIndex: 0 }, '*')
+  }, html)
+  await show(fixture.question)
+  await expect(qa).toHaveAttribute('data-ended', '1')
+  await show(fixture.answer)
+  await expect(qa).toHaveAttribute('data-ended', '2')
+  expect(requests).toEqual([fixture.questionUrl, fixture.answerUrl])
+  const replay = qa.locator('.anki-audio[data-autoplay="false"]')
+  await replay.locator('svg').click()
+  await expect(qa).toHaveAttribute('data-ended', '3')
+  await expect(replay).toHaveAttribute('aria-pressed', 'false')
+  await show(fixture.question)
+  await expect(qa).toHaveAttribute('data-ended', '4')
+  await expect(qa).toHaveAttribute('data-started', '4')
+  expect(requests).toEqual([fixture.questionUrl, fixture.answerUrl, fixture.questionUrl, fixture.questionUrl])
 })
