@@ -1360,17 +1360,41 @@ def reorder_note_field(note_type_id: str, field_order: int, payload: FieldReorde
 
 
 @app.patch("/api/note-types/{note_type_id}/notes/{note_index}/fields/{field_order}")
-def update_note_field(note_type_id: str, note_index: int, field_order: int, patch: NoteFieldPatch) -> dict:
-    note_type = _get_note_type(note_type_id)
+def update_note_field(
+    note_type_id: str, note_index: int, field_order: int, patch: NoteFieldPatch, compact: bool = False,
+) -> dict:
+    state = _backend_state()
+    note_type = _get_note_type(note_type_id, state)
     if not 0 <= note_index < len(note_type.notes):
         raise HTTPException(status_code=404, detail="노트를 찾지 못했습니다.")
     if not 0 <= field_order < len(note_type.fields):
         raise HTTPException(status_code=404, detail="필드를 찾지 못했습니다.")
-    values = note_type.notes[note_index]
-    while len(values) < len(note_type.fields):
-        values.append("")
-    values[field_order] = patch.value
-    return _workspace_data() or {}
+    if "\x1f" in patch.value:
+        raise HTTPException(status_code=400, detail="Anki 필드 구분 문자는 입력할 수 없습니다.")
+    previous = note_type.notes[note_index]
+    updated = previous + [""] * (len(note_type.fields) - len(previous))
+    updated[field_order] = patch.value
+    if not compact:
+        note_type.notes[note_index] = updated
+        return _workspace_data(state) or {}
+
+    package = state.package
+    assert package is not None  # _get_note_type checks the active workspace.
+    before, blank_before = card_counts(package, note_type, only_row=note_index)
+    note_type.notes[note_index] = updated
+    try:
+        after, blank_after = card_counts(package, note_type, only_row=note_index)
+    except Exception:
+        note_type.notes[note_index] = previous
+        raise
+    return {
+        "note_type_id": note_type_id,
+        "note_index": note_index,
+        "field_order": field_order,
+        "value": patch.value,
+        "card_delta": after - before,
+        "blank_delta": blank_after - blank_before,
+    }
 
 
 @app.post("/api/note-types/{note_type_id}/clone")

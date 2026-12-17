@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { writeFile } from '@tauri-apps/plugin-fs'
 import App from './App'
-import { api, type Workspace } from './api'
+import { api, type NoteFieldUpdate, type Workspace } from './api'
 
 const native = vi.hoisted(() => ({
   destroy: vi.fn(),
@@ -59,6 +59,51 @@ async function edit() {
   fireEvent.change(input, { target: { value: 'after' } })
   return input
 }
+
+it('merges queued compact edits to the same note and another row without mutating the original workspace', async () => {
+  const initial = workspace()
+  const type = initial.note_types[0]
+  type.fields.push({ name: 'Back', order: 1 })
+  type.notes = [['before', 'answer'], ['second', 'other']]
+  type.card_count = 3
+  type.blank_card_count = 1
+  const previous = structuredClone(initial)
+  vi.mocked(api.status).mockResolvedValueOnce(initial)
+  let finish!: (response: NoteFieldUpdate) => void
+  vi.mocked(api.updateNoteField)
+    .mockImplementationOnce(() => new Promise<NoteFieldUpdate>((resolve) => { finish = resolve }))
+    .mockResolvedValueOnce({ note_type_id: 'basic', note_index: 0, field_order: 1, value: 'new answer', card_delta: 0, blank_delta: 1 })
+    .mockResolvedValueOnce({ note_type_id: 'basic', note_index: 1, field_order: 0, value: 'new second', card_delta: 1, blank_delta: 1 })
+
+  fireEvent.blur(await edit())
+  await waitFor(() => expect(api.updateNoteField).toHaveBeenCalledOnce())
+  for (const text of ['answer', 'second']) {
+    fireEvent.doubleClick(screen.getByText(text))
+    const input = screen.getByDisplayValue(text)
+    fireEvent.change(input, { target: { value: 'new ' + text } })
+    fireEvent.blur(input)
+  }
+  await act(async () => finish({ note_type_id: 'basic', note_index: 0, field_order: 0, value: 'after', card_delta: 1, blank_delta: -1 }))
+  await screen.findByText('new second')
+  expect(screen.getByText('after')).toBeTruthy()
+  expect(screen.getByText('new answer')).toBeTruthy()
+  expect(initial).toEqual(previous)
+  fireEvent.click(screen.getByTitle('개요'))
+  expect(await screen.findByText('노트 2개 · 카드 5개 · 필드 2개')).toBeTruthy()
+  expect(screen.getByText(/빈 카드가 2개/)).toBeTruthy()
+})
+
+it('uses the server value and leaves missing card counts unknown on compact updates', async () => {
+  vi.mocked(api.updateNoteField).mockResolvedValueOnce({
+    note_type_id: 'basic', note_index: 0, field_order: 0, value: 'server value', card_delta: 1, blank_delta: 1,
+  })
+  fireEvent.blur(await edit())
+  await screen.findByText('server value')
+  fireEvent.click(screen.getByTitle('개요'))
+  await screen.findByText('노트 1개 · 필드 1개')
+  expect(screen.queryByText('저장 후 예상 카드')).toBeNull()
+  expect(screen.queryByText(/빈 카드가/)).toBeNull()
+})
 
 it.each(['shortcut', 'button'])('waits for a single field update before saving via %s', async (method) => {
   let finish!: (value: Workspace) => void

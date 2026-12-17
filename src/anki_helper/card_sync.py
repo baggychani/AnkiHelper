@@ -100,14 +100,20 @@ class Plan:
     blank: int
 
 
-def plans(package: DeckPackage, item: NoteType, *, changes_only: bool = False) -> Iterator[Plan]:
+def plans(
+    package: DeckPackage, item: NoteType, *, changes_only: bool = False, only_row: int | None = None,
+) -> Iterator[Plan]:
     """Field edits add cards but never discard a previously generated blank."""
     index = package.card_index
     rules = compile_rules(item)
     ids = package.note_ids.get(item.id, [])
     tags = package.note_tags.get(item.id, [])
     changed_layout = index.layouts.get(item.id) != card_layout(item)
-    for pos, values in enumerate(item.notes):
+    if only_row is not None and not 0 <= only_row < len(item.notes):
+        raise IndexError("노트를 찾지 못했습니다.")
+    # Index directly. Filtering enumerate() would still walk an entire large deck.
+    rows = enumerate(item.notes) if only_row is None else ((only_row, item.notes[only_row]),)
+    for pos, values in rows:
         nid = ids[pos] if pos < len(ids) else None
         previous = index.by_note.get(nid, []) if nid is not None else []
         tag = tags[pos] if pos < len(tags) else ""
@@ -139,9 +145,9 @@ def plans(package: DeckPackage, item: NoteType, *, changes_only: bool = False) -
         yield Plan(pos, nid, keep, remove, add, blank)
 
 
-def card_counts(package: DeckPackage, item: NoteType) -> tuple[int, int]:
+def card_counts(package: DeckPackage, item: NoteType, *, only_row: int | None = None) -> tuple[int, int]:
     total = blank = 0
-    for plan in plans(package, item):
+    for plan in plans(package, item, only_row=only_row):
         total += len(plan.keep) + len(plan.add)
         blank += plan.blank
     return total, blank

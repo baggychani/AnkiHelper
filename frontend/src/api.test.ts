@@ -71,6 +71,22 @@ describe('API client', () => {
     await expect(api.open('broken.apkg')).rejects.toThrow('APKG를 읽지 못했습니다.')
   })
 
+  it('requests a compact note field response and accepts both deltas and legacy workspaces', async () => {
+    const update = { note_type_id: 'basic', note_index: 4, field_order: 2, value: '수정', card_delta: 1, blank_delta: -1 }
+    const legacy = { note_types: [], source_name: 'legacy.apkg' }
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => update })
+      .mockResolvedValueOnce({ ok: true, json: async () => legacy })
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(api.updateNoteField('basic', 4, 2, '수정')).resolves.toEqual(update)
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:8765/api/note-types/basic/notes/4/fields/2?compact=true',
+      expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ value: '수정' }) }),
+    )
+    await expect(api.updateNoteField('basic', 4, 2, '기존')).resolves.toEqual(legacy)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
   it('only treats a valid card-removal conflict as a request for consent', async () => {
     const detail = { code: 'card_removal', token: 'check', cards: 3, reviewed_cards: 2, reviews: 7, templates: ['Reverse'] }
     const fetchMock = vi.fn()

@@ -599,7 +599,27 @@ function App() {
   const updateCell = async (row: number, fieldOrder: number, value: string) => {
     if (!selected) return
     try {
-      setWorkspace(await api.updateNoteField(selected.id, row, fieldOrder, value))
+      const result = await api.updateNoteField(selected.id, row, fieldOrder, value)
+      // Apply queued responses to the latest rows, including earlier edits to this note.
+      setWorkspace((current) => {
+        if ('note_types' in result) return result
+        if (!current) return current
+        const index = current.note_types.findIndex((item) => item.id === result.note_type_id)
+        const type = current.note_types[index]
+        const previous = type?.notes[result.note_index]
+        if (!previous) return current
+        const fields = previous.slice()
+        while (fields.length < type.fields.length) fields.push('')
+        fields[result.field_order] = result.value
+        const notes = type.notes.slice()
+        notes[result.note_index] = fields
+        const updated = { ...type, notes }
+        if (type.card_count != null) updated.card_count = type.card_count + result.card_delta
+        if (type.blank_card_count != null) updated.blank_card_count = type.blank_card_count + result.blank_delta
+        const noteTypes = current.note_types.slice()
+        noteTypes[index] = updated
+        return { ...current, note_types: noteTypes }
+      })
       setDirty(true)
       notify('셀 내용을 수정했습니다.')
     } catch (caught) {

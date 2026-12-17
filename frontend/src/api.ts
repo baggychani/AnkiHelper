@@ -33,6 +33,15 @@ export type Workspace = {
   recovery_path?: string | null
 }
 
+export type NoteFieldUpdate = {
+  note_type_id: string
+  note_index: number
+  field_order: number
+  value: string
+  card_delta: number
+  blank_delta: number
+}
+
 export type CardRemoval = {
   code: 'card_removal'
   token: string
@@ -212,7 +221,7 @@ export const api = {
       body: JSON.stringify({ destination_order: destinationOrder, mode }),
     }),
   updateNoteField: (noteTypeId: string, noteIndex: number, fieldOrder: number, value: string) =>
-    request<Workspace>(`/api/note-types/${noteTypeId}/notes/${noteIndex}/fields/${fieldOrder}`, { method: 'PATCH', body: JSON.stringify({ value }) }),
+    request<NoteFieldUpdate | Workspace>(`/api/note-types/${noteTypeId}/notes/${noteIndex}/fields/${fieldOrder}?compact=true`, { method: 'PATCH', body: JSON.stringify({ value }) }),
   cloneNoteType: (noteTypeId: string, name: string, moveCards = true) =>
     request<Workspace>(`/api/note-types/${noteTypeId}/clone`, { method: 'POST', body: JSON.stringify({ name, move_cards: moveCards }) }),
   deleteNoteType: (noteTypeId: string) =>
