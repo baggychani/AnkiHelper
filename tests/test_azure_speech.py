@@ -25,6 +25,7 @@ class AzureSpeechTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
+        stack.enter_context(patch.object(speech, "_cache", speech._SpeechCache()))
         self.path = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "speech.dat"
         stack.enter_context(patch.object(speech, "_path", return_value=self.path))
         self.https = stack.enter_context(patch("http.client.HTTPSConnection"))
@@ -39,18 +40,25 @@ class AzureSpeechTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "current-user DPAPI requires Windows")
     def test_temporary_windows_credentials_survive_reload_then_delete(self):
-        self.assertEqual(self.client.get(SETTINGS).json(), {"configured": False, "region": ""})
+        self.assertEqual(self.client.get(SETTINGS).json(), {"configured": False, "region": "", "key_tail": ""})
         result = self.client.put(SETTINGS, json={"key": KEY, "region": "KoreaCentral"})
-        self.assertEqual(result.json(), {"configured": True, "region": "koreacentral"})
+        self.assertEqual(result.json(), {"configured": True, "region": "koreacentral", "key_tail": KEY[-4:]})
         self.assertEqual([self.path], list(self.path.parent.iterdir()))
         self.assertNotIn(KEY.encode(), self.path.read_bytes())
         self.assertEqual(self.client.get(SETTINGS).json(), result.json())
         self.assertEqual(speech._load(), ("koreacentral", KEY))
         self.path.write_bytes(b"damaged")
         self.assertEqual(self.client.get(SETTINGS).status_code, 400)
-        self.assertEqual(self.client.delete(SETTINGS).json(), {"configured": False, "region": ""})
+        self.assertEqual(self.client.delete(SETTINGS).json(), {"configured": False, "region": "", "key_tail": ""})
         self.assertFalse(self.path.exists())
         self.https.assert_not_called()
+
+    def test_settings_show_only_the_last_four_characters_of_a_long_key(self):
+        with patch.object(speech, "_load", return_value=("koreacentral", KEY)):
+            self.assertEqual(self.client.get(SETTINGS).json(),
+                             {"configured": True, "region": "koreacentral", "key_tail": "-key"})
+        with patch.object(speech, "_load", return_value=("koreacentral", "short")):
+            self.assertEqual(self.client.get(SETTINGS).json()["key_tail"], "")
 
     def test_bad_requests_never_reflect_the_key_or_write_plaintext(self):
         for body in (
@@ -103,6 +111,65 @@ class AzureSpeechTests(unittest.TestCase):
         self.assertEqual(doc[0][0].text, text)
         self.assertFalse(list(doc[0][0]))
         self.assertNotIn(KEY.encode(), method.kwargs["body"])
+
+    @patch.object(speech, "_load", Mock(return_value=("centralindia", KEY)))
+    def test_voice_list_refresh_replaces_only_after_success(self):
+        url = "/api/speech/voices"
+        row = {"ShortName": VOICE, "Locale": "hi-IN", "LocalName": "स्वरा", "Gender": "Female"}
+        self.response.read.return_value = json.dumps([row]).encode()
+        first = self.client.get(url).json()
+        self.assertEqual(self.client.get(url).json(), first)
+        self.assertEqual(self.connection.request.call_count, 1)
+        self.response.read.return_value = b"[]"
+        self.assertEqual(self.client.get(url + "?refresh=true").status_code, 400)
+        self.assertEqual(self.client.get(url).json(), first)
+        self.response.read.return_value = json.dumps([{**row, "LocalName": "Swara"}]).encode()
+        self.assertEqual(self.client.get(url + "?refresh=true").json()[0]["display_name"], "Swara")
+        self.assertEqual(self.client.get(url).json()[0]["display_name"], "Swara")
+        self.assertEqual(self.connection.request.call_count, 3)
+
+    @patch.object(speech, "_load", Mock(return_value=("centralindia", KEY)))
+    def test_preview_matches_exact_text_voice_rate_and_is_available_to_batch(self):
+        url = "/api/speech/preview"
+        sample = {"text": "पानी", "voice": VOICE, "rate": 10}
+        for _ in range(2):
+            result = self.client.post(url, json=sample)
+            self.assertEqual(base64.b64decode(result.json()["audio"]), AUDIO)
+        self.assertEqual(speech.cached_audio(**sample), AUDIO)
+        self.assertEqual(self.connection.request.call_count, 1)
+        for change in ({"voice": "hi-IN-AaravNeural"}, {"rate": 15}, {"text": "पानी?"}):
+            self.assertIsNone(speech.cached_audio(**{**sample, **change}))
+            self.assertEqual(self.client.post(url, json={**sample, **change}).status_code, 200)
+        self.assertEqual(self.connection.request.call_count, 4)
+        self.assertFalse(self.path.exists())
+
+    def test_preview_cache_is_lru_and_bounded_by_audio_bytes(self):
+        with patch.object(speech, "synthesize", return_value=AUDIO), patch.object(speech, "_MAX_PREVIEWS", 2):
+            for word in ("one", "two", "one", "three"):
+                speech.preview_audio(word, VOICE, 0)
+            self.assertIsNone(speech.cached_audio("two", VOICE, 0))
+            self.assertEqual(speech.cached_audio("one", VOICE, 0), AUDIO)
+            with patch.object(speech, "_MAX_PREVIEW_BYTES", len(AUDIO)):
+                speech.preview_audio("four", VOICE, 0)
+            self.assertEqual(speech.cached_audio("four", VOICE, 0), AUDIO)
+            self.assertIsNone(speech.cached_audio("one", VOICE, 0))
+            self.assertIsNone(speech.cached_audio("three", VOICE, 0))
+
+    def test_cache_does_not_cross_a_settings_save_or_delete(self):
+        voices = json.dumps([{"ShortName": VOICE, "Locale": "hi-IN", "Gender": "Female"}]).encode()
+        with patch.object(speech, "_request", return_value=voices) as request, \
+             patch.object(speech, "synthesize", return_value=AUDIO), \
+             patch.object(speech, "_dpapi", return_value=b"fake ciphertext"):
+            for save in (True, False):
+                speech.voices()
+                speech.preview_audio("word", VOICE, 0)
+                if save:
+                    speech.save_settings("centralindia", KEY)
+                else:
+                    speech.clear_settings()
+                self.assertIsNone(speech.cached_audio("word", VOICE, 0))
+                speech.voices()
+            self.assertEqual(request.call_count, 3)
 
     @patch.object(speech, "_load", Mock(return_value=("eastus", KEY)))
     def test_validation_precedes_all_network_calls(self):

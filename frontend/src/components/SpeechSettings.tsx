@@ -1,186 +1,123 @@
-import { useEffect, useRef, useState } from 'react'
-import { LockKeyhole } from 'lucide-react'
-import { request } from '../api'
+import { useEffect, useMemo, useState } from 'react'
+import { ArrowRight, CircleHelp, Minus, Plus, RotateCcw } from 'lucide-react'
+import type { NoteType } from '../api'
+import { SpeechSample } from './SpeechSample'
+import { Section } from './SpeechParts'
+import { fieldClass, labelClass, policies } from './speechStyles'
+import { speedLabel, voiceLabel } from './speechLabels'
+import { chooseVoice, loadProfile, rememberProfile, type SpeechChoice, type SpeechProfile, type Voice } from './speechProfiles'
 
-type Voice = { name: string; locale: string; display_name: string; gender: string }
-type Settings = { configured: boolean; region: string }
 type Props = {
-  voice: Voice | undefined
-  rate: number
-  onVoice: (voice?: Voice) => void
-  onRate: (rate: number) => void
+  item: NoteType
+  rows: number[]
+  base: string
+  voices: Voice[]
+  hidden: boolean
+  onChoice: (choice?: SpeechChoice) => void
   onBusy: (busy: boolean) => void
 }
 
-const input = 'block w-full min-w-0 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-sm outline-indigo-500'
-const button = 'rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm hover:bg-indigo-50 disabled:opacity-50'
 const languages = new Intl.DisplayNames(['ko'], { type: 'language' })
-const favorite = 'ankihelper:speech-voice'
+const RATE_MIN = -50
+const RATE_MAX = 50
 
-export function SpeechSettings({ voice, rate, onVoice, onRate, onBusy }: Props) {
-  const [region, setRegion] = useState('')
-  const key = useRef('')
-  const [keyLength, setKeyLength] = useState(0)
-  const setKey = (value: string) => {
-    key.current = value
-    setKeyLength(value.length)
-  }
-  const [configured, setConfigured] = useState(false)
-  const [changing, setChanging] = useState(false)
-  const [status, setStatus] = useState('저장된 설정 확인 중…')
-  const [voices, setVoices] = useState<Voice[]>([])
-  const [sample, setSample] = useState('')
-  const [audio, setAudio] = useState('')
-  const [warning, setWarning] = useState('')
-  const [loadedRegion, setLoadedRegion] = useState('')
-
-  useEffect(() => {
-    let active = true
-    request<Settings>('/api/speech/settings').then(saved => {
-      if (active) {
-        setRegion(saved.region)
-        setLoadedRegion(saved.region)
-        setConfigured(saved.configured)
-        setChanging(!saved.configured)
-      }
-    }).catch(error => {
-      if (active) { setWarning(error.message); setChanging(true) }
-    }).finally(() => { if (active) setStatus('') })
-    return () => { active = false; key.current = '' }
-  }, [])
-
-  const choose = (next?: Voice) => {
-    setAudio('')
-    onVoice(next)
-    if (next) localStorage.setItem(favorite, next.name)
-  }
-
-  const perform = async (action: 'save' | 'clear' | 'load' | 'preview') => {
-    if (status) return
-    onBusy(true)
-    setStatus(action === 'preview' ? '미리 듣기 생성 중…' : 'Azure 설정 확인 중…')
-    setWarning('')
-    try {
-      if (action === 'preview') {
-        const result = await request<{audio: string}>('/api/speech/preview', {
-          method: 'POST', body: JSON.stringify({ text: sample, voice: voice?.name, rate }),
-        })
-        setAudio('data:audio/mpeg;base64,' + result.audio)
-        return
-      }
-      choose(undefined)
-      setVoices([])
-      if (action === 'clear') {
-        await request('/api/speech/settings', { method: 'DELETE' })
-        setKey('')
-        setRegion('')
-        setLoadedRegion('')
-        setChanging(true)
-        setConfigured(false)
-        return
-      }
-      if (action === 'save') {
-        const saved = await request<Settings>('/api/speech/settings', {
-          method: 'PUT', body: JSON.stringify({ region: region.trim(), key: key.current.trim() }),
-        })
-        setKey('')
-        setRegion(saved.region)
-        setLoadedRegion(saved.region)
-        setConfigured(true)
-        setChanging(false)
-      }
-      const list = await request<Voice[]>('/api/speech/voices')
-      const previous = localStorage.getItem(favorite)
-      setVoices(list)
-      choose(list.find(v => v.name === previous) ?? list.find(v => v.locale === 'hi-IN') ?? list[0])
-    } catch (caught) {
-      setWarning(caught instanceof Error ? caught.message : 'Azure 연결을 확인하세요.')
-    } finally {
-      setStatus('')
-      onBusy(false)
-    }
-  }
-  const locales = [...new Set(voices.map(v => v.locale))]
-  return <div className="space-y-3">
-    {changing ? <section className="space-y-2 rounded-xl bg-slate-50 p-4">
-      <div className="grid grid-cols-3 gap-3">
-        <label>Azure 리소스 지역
-          <input className={input} placeholder="koreacentral" autoComplete="off" value={region}
-            onChange={e => setRegion(e.target.value)} />
-        </label>
-        <label className="col-span-2">Azure Speech 키
-          <span className="relative block">
-            <LockKeyhole aria-hidden size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-            <input className={input + ' speech-key pl-9'} type="password" autoComplete="off" spellCheck={false}
-              data-1p-ignore data-lpignore="true" draggable={false} placeholder="키를 붙여넣으세요" value={'•'.repeat(keyLength)}
-              onCopy={e => e.preventDefault()} onCut={e => e.preventDefault()} onContextMenu={e => e.preventDefault()}
-              onDragStart={e => e.preventDefault()} onDrop={e => e.preventDefault()}
-              onKeyDown={e => {
-                if (((e.ctrlKey || e.metaKey) && ['x', 'c'].includes(e.key.toLowerCase()))
-                  || (e.shiftKey && e.key === 'Delete')) e.preventDefault()
-              }}
-              onPaste={e => {
-                e.preventDefault()
-                // The clipboard value never becomes the WebView's input value or undo buffer.
-                const pasted = e.clipboardData.getData('text/plain').trim()
-                if (pasted) setKey(pasted)
-              }}
-              onChange={e => {
-                // Manual editing: preserve masked characters on each side of the caret.
-                const field = e.currentTarget
-                const caret = field.selectionStart ?? field.value.length
-                const delta = key.current.length - field.value.length
-                const next = field.value.replace(/•/g, (_, i: number) => key.current[i < caret ? i : i + delta] ?? '')
-                setKey(next)
-                field.value = '•'.repeat(next.length)
-                field.setSelectionRange(caret, caret)
-              }} />
-          </span>
-        </label>
-      </div>
-      <p className="text-xs leading-5 text-slate-600">키는 현재 Windows 계정으로 암호화해 이 컴퓨터에 저장합니다. APKG에 포함되지 않습니다.</p>
-      <div className="flex gap-2">
-        <button className={button} disabled={!keyLength || !region.trim()} onClick={() => void perform('save')}>저장하고 음성 목록 받기</button>
-        {configured && <>
-          <button className={button} onClick={() => { setKey(''); setRegion(loadedRegion); setChanging(false) }}>변경 취소</button>
-          <button className={button} onClick={() => void perform('clear')}>저장한 키 지우기</button>
-        </>}
-      </div>
-    </section> : configured && <div className="flex flex-wrap items-center gap-2">
-      <span className="mr-auto inline-flex items-center gap-2 text-slate-600"><LockKeyhole aria-hidden size={15} />
-        Azure Speech · {loadedRegion} · 키 저장됨</span>
-      <button className={button} onClick={() => { setChanging(true); setWarning('') }}>키 설정</button>
-      <button className={button} onClick={() => void perform('load')}>{voices.length ? '음성 목록 새로고침' : '음성 목록 받기'}</button>
-    </div>}
-    {!!status && <p role="status">{status}</p>}
-    {warning && <p role="alert" className="rounded-lg bg-amber-50 p-3 text-amber-950">{warning}</p>}
-    {voice && !!voices.length && !changing && <>
-      <div className="grid grid-cols-3 gap-3">
-        <label>언어
-          <select className={input} value={voice.locale} onChange={e => choose(voices.find(v => v.locale === e.target.value))}>
-            {locales.map(code => <option key={code} value={code}>{languages.of(code)} · {code}</option>)}
-          </select>
-        </label>
-        <label>화자
-          <select className={input} value={voice.name} onChange={e => choose(voices.find(v => v.name === e.target.value))}>
-            {voices.filter(v => v.locale === voice.locale).map(v =>
-              <option key={v.name} value={v.name}>{v.display_name} · {v.gender === 'Female' ? '여성' : v.gender === 'Male' ? '남성' : v.gender}</option>)}
-          </select>
-        </label>
-        <label>읽기 속도 {rate > 0 ? '+' : ''}{rate}%
-          <input className="mt-3 block w-full accent-indigo-600" type="range" min="-50" max="50" step="5" value={rate}
-            onChange={e => { onRate(Number(e.target.value)); setAudio('') }} />
-        </label>
-      </div>
-      <div className="flex gap-2">
-        <input aria-label="미리 들을 문장" className={input} value={sample} maxLength={300} placeholder="미리 들을 문장 입력 (최대 300자)"
-          onChange={e => { setSample(e.target.value); setAudio('') }} />
-        <button className={button + ' shrink-0'} disabled={!sample.trim()} onClick={() => void perform('preview')}>미리 듣기</button>
-      </div>
-      {audio && <audio aria-label="음성 미리 듣기" controls autoPlay src={audio} className="w-full" />}
-      <p className="text-xs text-slate-600">미리 듣기를 누르면 입력한 문장을 Azure로 보내며 사용료가 발생할 수 있습니다.</p>
-    </>}
-  </div>
+function languageName(locale: string) {
+  try { return languages.of(locale) ?? locale }
+  catch { return languages.of(locale.split('-')[0]) ?? locale }
 }
 
-export type { Voice }
+export function SpeechSettings({ item, rows, base, voices, hidden, onChoice, onBusy }: Props) {
+  const [profile, setProfile] = useState(() => loadProfile(item))
+  const { source, target, policy, rate } = profile
+  const voice = useMemo(() => chooseVoice(voices, profile, item), [voices, profile, item])
+  const peers = useMemo(() => voices.filter(v => v.locale === voice?.locale), [voices, voice])
+  const locales = useMemo(() => [...new Set(voices.map(v => v.locale))]
+    .map(code => ({ code, label: languageName(code) }))
+    .sort((a, b) => a.label.localeCompare(b.label, 'ko')), [voices])
+  const choice = useMemo<SpeechChoice | undefined>(() => voice && ({
+    ...profile, voice: voice.name, display: voiceLabel(voice, peers),
+    gender: voice.gender === 'Female' ? 'f' : voice.gender === 'Male' ? 'm' : 'x',
+  }), [voice, profile, peers])
+  const valid = target >= 0 && (target !== source || policy === 'append')
+  useEffect(() => { onChoice(valid ? choice : undefined) }, [choice, valid, onChoice])
+
+  function update(change: Partial<SpeechProfile>) {
+    const next = { ...profile, voice: voice?.name ?? '', ...change }
+    // 같은 필드에 넣을 때는 기존 내용을 지우지 않도록 '뒤에 추가'만 허용한다.
+    if (next.target === next.source) next.policy = 'append'
+    if (change.voice) localStorage.setItem('ankihelper:speech-voice', change.voice)
+    setProfile(next)
+    rememberProfile(item, next)
+  }
+  function switchSource(order: number) {
+    if (voice) rememberProfile(item, { ...profile, voice: voice.name })
+    const next = loadProfile(item, order)
+    setProfile(next)
+    rememberProfile(item, next)
+  }
+  function step(delta: number) {
+    // 0.1× 단위로 맞춘다 (예전 5% 값도 가까운 칸으로).
+    const next = Math.round((rate + delta) / 10) * 10
+    update({ rate: Math.max(RATE_MIN, Math.min(RATE_MAX, next)) })
+  }
+
+  if (!voice || !choice) return null
+  const options = item.fields.map(f => <option key={f.order} value={f.order}>{f.name}</option>)
+  const same = target >= 0 && target === source
+  const help = policies.find(([value]) => value === policy)?.[2]
+  return <div className="space-y-5">
+    <Section>
+      <div className="grid grid-cols-[1fr_auto_1fr_1.1fr] items-end gap-x-2 gap-y-3">
+        <label className={labelClass}><span>읽을 필드</span>
+          <select className={fieldClass} value={source} onChange={e => switchSource(+e.target.value)}>{options}</select>
+        </label>
+        <ArrowRight aria-hidden className="mb-2.5 text-slate-400" size={16} />
+        <label className={labelClass}><span>넣을 필드</span>
+          <select className={fieldClass + (target < 0 || same && policy !== 'append' ? ' border-amber-400' : '')} value={target}
+            onChange={e => update({ target: +e.target.value })} aria-invalid={target < 0 || same && policy !== 'append'}>
+            <option value="-1">선택하세요</option>{options}
+          </select>
+        </label>
+        <label className={labelClass + ' ml-2'}>
+          <span className="flex items-center gap-1">이미 내용이 있으면
+            <span title={help} aria-label={help} role="img" className="cursor-help text-slate-400"><CircleHelp size={13} aria-hidden /></span>
+          </span>
+          <select className={fieldClass} value={policy} onChange={e => update({ policy: e.target.value as SpeechProfile['policy'] })}>
+            {policies.map(([value, title]) => <option key={value} value={value} disabled={same && value !== 'append'}>{title}</option>)}
+          </select>
+        </label>
+      </div>
+    </Section>
+
+    <Section>
+      <div className="grid grid-cols-[1fr_1fr_auto] items-end gap-3">
+        <label className={labelClass}><span>언어</span>
+          <select className={fieldClass} value={voice.locale} onChange={e => update({ voice: voices.find(v => v.locale === e.target.value)?.name })}>
+            {locales.map(({ code, label }) => <option key={code} value={code}>{label}</option>)}
+          </select>
+        </label>
+        <label className={labelClass}><span>화자</span>
+          <select className={fieldClass} value={voice.name} onChange={e => update({ voice: e.target.value })}>
+            {peers.map(v => <option key={v.name} title={v.display_name} value={v.name}>{voiceLabel(v, peers)}</option>)}
+          </select>
+        </label>
+        <div className={labelClass}>
+          <span id="speech-rate-label">속도</span>
+          <div role="group" aria-labelledby="speech-rate-label" className="flex h-9 items-center rounded-lg border border-slate-200 bg-white">
+            <button type="button" aria-label="느리게" className="grid h-full w-9 place-items-center rounded-l-lg text-slate-600 hover:bg-slate-50 disabled:opacity-30"
+              disabled={rate <= RATE_MIN} onClick={() => step(-10)}><Minus size={15} /></button>
+            <output aria-label="읽기 속도" className="min-w-14 flex-1 text-center text-sm font-semibold tabular-nums text-slate-900">{speedLabel(rate)}</output>
+            <button type="button" aria-label="빠르게" className="grid h-full w-9 place-items-center rounded-r-lg text-slate-600 hover:bg-slate-50 disabled:opacity-30"
+              disabled={rate >= RATE_MAX} onClick={() => step(10)}><Plus size={15} /></button>
+            <button type="button" aria-label="기본 속도" title="기본 속도 1.0×"
+              disabled={!rate} className="grid h-full w-8 place-items-center border-l border-slate-100 text-slate-500 hover:text-indigo-700 disabled:cursor-default disabled:text-slate-300 disabled:hover:text-slate-300"
+              onClick={() => update({ rate: 0 })}><RotateCcw size={13} /></button>
+          </div>
+        </div>
+      </div>
+    </Section>
+
+    <SpeechSample key={`${source}-${voice.locale}`} item={item} rows={rows} base={base} choice={choice}
+      locale={voice.locale} onBusy={onBusy} update={update} hidden={hidden} />
+  </div>
+}

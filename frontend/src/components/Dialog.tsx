@@ -15,12 +15,15 @@ export function Dialog({ label, labelledBy, describedBy, onDismiss, dismissOnBac
   useLayoutEffect(() => {
     const dialog = ref.current!
     dialog.showModal()
-    return () => { dialog.close() }
+    return () => {
+      playDialogExit(dialog)
+      dialog.close()
+    }
   }, [])
 
   return createPortal(
     <dialog ref={ref} aria-modal="true" aria-label={label} aria-labelledby={labelledBy} aria-describedby={describedBy}
-      className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none border-0 bg-transparent p-0 text-slate-900 outline-none backdrop:bg-transparent"
+      className="app-dialog fixed inset-0 m-0 h-full max-h-none w-full max-w-none border-0 bg-transparent p-0 text-slate-900 outline-none backdrop:bg-transparent"
       onCancel={(event) => { event.preventDefault(); event.stopPropagation(); onDismiss?.() }}
       onKeyDown={(event) => {
         event.stopPropagation()
@@ -47,4 +50,22 @@ export function Dialog({ label, labelledBy, describedBy, onDismiss, dismissOnBac
       </div>
     </dialog>, document.body,
   )
+}
+
+/**
+ * React removes the dialog as soon as its parent stops rendering it, so the
+ * closing motion plays on a short-lived, inert copy of the last frame.
+ */
+function playDialogExit(dialog: HTMLDialogElement) {
+  if (import.meta.env.MODE === 'test' || typeof window.matchMedia !== 'function') return
+  const ghost = dialog.cloneNode(true) as HTMLElement
+  ghost.removeAttribute('id')
+  ghost.querySelectorAll('[id]').forEach((element) => element.removeAttribute('id'))
+  ghost.setAttribute('aria-hidden', 'true')
+  ghost.setAttribute('inert', '')
+  ghost.classList.add('app-dialog-leave')
+  document.body.appendChild(ghost)
+  const remove = () => ghost.remove()
+  ghost.addEventListener('animationend', (event) => { if (event.target === ghost.firstElementChild) remove() })
+  window.setTimeout(remove, 260)
 }

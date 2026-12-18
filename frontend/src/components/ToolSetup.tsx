@@ -37,8 +37,6 @@ export function ToolSetup({ item, request, onChange }: {
     </div>
     <label className="flex items-center gap-2"><input type="checkbox" className="size-4 accent-indigo-600"
       checked={data.case_sensitive} onChange={e => change({ case_sensitive: e.target.checked })} />대소문자 구분</label>
-    <p className="text-xs leading-5 text-slate-600">예를 들어 뜻 앞의 ①만 지우려면 ‘맨 앞에서만’을 고르고 바꿀 내용을 비워 두세요.
-      HTML 태그와 음성 파일명은 검색에서 제외합니다. 서로 다른 서식에 걸친 문구는 한 번에 찾지 않습니다.</p>
   </>
 }
 

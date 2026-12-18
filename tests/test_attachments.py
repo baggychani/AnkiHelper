@@ -4,6 +4,7 @@ import base64
 import tempfile
 import unittest
 from contextlib import ExitStack
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,6 +31,8 @@ class AttachmentTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         stack.enter_context(patch("anki_helper.package_io._backup_dir", return_value=self.root))
+        stack.enter_context(patch.object(azure_speech, "_cache", azure_speech._SpeechCache()))
+        stack.enter_context(patch.object(azure_speech, "_path", return_value=self.root / "speech.dat"))
         stack.enter_context(patch.object(azure_speech, "_load", return_value=("centralindia", "test")))
         stack.enter_context(patch.object(azure_speech, "_request", side_effect=AssertionError("unexpected Azure call")))
         self.synthesize = stack.enter_context(patch.object(azure_speech, "synthesize", return_value=AUDIO))
@@ -72,6 +75,79 @@ class AttachmentTests(unittest.TestCase):
 
     def media(self):
         return {entry["name"]: entry["stored_name"] for entry in media_items(self.package)}
+
+    def test_sample_uses_clean_text_and_exact_naming_rules_without_replacing_plan(self):
+        self.item.notes[3][0] = " <b>चाय</b> [sound:guide.mp3] "
+        options = dict(
+            kind="speech", rows=[3], source=0, target=1, label=2, voice=VOICE,
+            prefix="deck_", gender="f", group="s", rate=15,
+        )
+        with patch("anki_helper.speech_files.date") as today:
+            today.today.return_value = date(2026, 12, 17)
+            sample = self.post("sample", **options)
+            self.assertEqual(sample, {"text": "चाय", "name": "deck_261217-4_hi_f_chai.mp3"})
+            collision = self.root / sample["name"]
+            collision.write_bytes(AUDIO)
+            import_media(self.package, [collision])
+            plan = self.post("preview", **options)
+            renamed = self.post("sample", **options)
+        self.assertNotEqual(renamed["name"], sample["name"])
+        self.assertEqual(renamed["name"], plan["entries"][0]["name"])
+        self.post("cancel", token=plan["token"])
+        self.assertEqual(self.item.notes[3][1], "")
+        self.synthesize.assert_not_called()
+
+    def test_sample_allows_only_one_row_and_limits_the_audition_length(self):
+        options = dict(kind="speech", source=0, target=1, voice=VOICE)
+        self.item.notes[0][0] = "<br>[sound:skip.mp3]"
+        self.item.notes[1][0] = "a" * 400
+        self.assertEqual(self.post("sample", rows=[0], **options), {"text": "", "name": ""})
+        self.assertEqual(self.post("sample", rows=[1], **options)["text"], "a" * azure_speech.MAX_PREVIEW)
+        for rows in ([], [0, 1], [-1]):
+            response = self.client.post(self.base + "attachments/sample", json={**options, "rows": rows})
+            self.assertEqual(response.status_code, 400)
+        self.synthesize.assert_not_called()
+
+    def test_previewed_clip_is_pinned_and_excluded_from_batch_character_estimate(self):
+        payload = {"voice": VOICE, "rate": 10, "text": "पैसे"}
+        for _ in range(2):
+            preview = self.client.post("/api/speech/preview", json=payload)
+            self.assertEqual(base64.b64decode(preview.json()["audio"]), AUDIO)
+        plan = self.speech([0, 1, 3], rate=10)
+        self.assertEqual((plan["updated"], plan["tasks"], plan["cached"]), (3, 2, 1))
+        self.assertEqual((plan["characters"], plan["current"]), (len("चाय"), "पैसे"))
+        # An eviction after the user reviewed the estimate must not increase paid requests.
+        azure_speech._clear_cache()
+        self.synthesize.return_value = AUDIO + b"second"
+        first = self.post("step", token=plan["token"])
+        self.assertEqual((first["current"], first["done"]), ("चाय", 1))
+        self.assertEqual(first["recent"], [{"name": FILENAME, "text": "पैसे"}])
+        self.synthesize.assert_called_once_with("पैसे", VOICE, 10)
+        self.finish(plan["token"])
+        self.assertEqual(self.synthesize.call_count, 2)
+        self.synthesize.assert_called_with("चाय", VOICE, 10)
+        self.assertTrue(_read_media_bytes(self.package, self.media()[FILENAME]).endswith(AUDIO))
+        self.assertEqual([row[1] for row in self.item.notes[:2]], [SOUND, SOUND])
+
+    def test_listen_only_returns_completed_speech_in_the_active_job(self):
+        for pos in range(4):
+            self.item.notes[pos] = [f"word{pos}", "", f"label{pos}"]
+        plan = self.speech([0, 1, 2, 3])
+        token = plan["token"]
+        name = plan["entries"][0]["name"]
+        url = self.base + "attachments/listen"
+        self.assertEqual(self.client.post(url, json={"token": token, "name": name}).status_code, 404)
+        for _ in range(4):
+            progress = self.post("step", token=token)
+        self.assertEqual(progress["current"], "")
+        self.assertEqual([entry["text"] for entry in progress["recent"]], ["word3", "word2", "word1"])
+        audio = self.post("listen", token=token, name=name)
+        self.assertTrue(base64.b64decode(audio["audio"]).endswith(AUDIO))
+        self.assertEqual(self.client.post(url, json={"token": "stale", "name": name}).status_code, 409)
+        self.assertEqual(self.client.post(url, json={"token": token, "name": "other.mp3"}).status_code, 404)
+        self.post("cancel", token=token)
+        self.assertEqual(self.client.post(url, json={"token": token, "name": name}).status_code, 409)
+        self.assertEqual(self.synthesize.call_count, 4)
 
     def test_five_hundred_recordings_batch_roundtrip_and_history(self):
         data = [[f"word{i}", ""] for i in range(500)]
@@ -152,8 +228,13 @@ class AttachmentTests(unittest.TestCase):
         response = self.client.post(self.base + "attachments/apply", json={"token": token})
         self.assertIn(response.status_code, (400, 409))
         self.assertEqual(self.item.notes[0][1], "")
-        self.post("retry", token=token)
-        self.finish(token)
+        retry = self.post("retry", token=token)
+        self.assertEqual((retry["current"], retry["done"], retry["remaining"], retry["failed"]), ("चाय", 1, 1, 0))
+        self.assertEqual(retry["recent"], [{"name": FILENAME, "text": "पैसे"}])
+        finished = self.post("step", token=token)
+        self.assertEqual((finished["current"], finished["done"], finished["remaining"]), ("", 2, 0))
+        self.assertEqual([entry["text"] for entry in finished["recent"]], ["चाय", "पैसे"])
+        self.post("apply", token=token)
         self.assertEqual(self.synthesize.call_count, 3)
         self.assertEqual(self.synthesize.call_args_list[1], self.synthesize.call_args_list[2])
         self.assertTrue(all(self.item.notes[pos][1].startswith("[sound:") for pos in (0, 3)))
@@ -186,6 +267,9 @@ class AttachmentTests(unittest.TestCase):
         (self.root / "chai.mp3").write_bytes(AUDIO + b"different")
         job = self.post("step", token=token)
         self.assertEqual((job["done"], job["failed"], job["remaining"]), (1, 1, 0))
+        self.assertEqual(job["recent"], [])
+        listen = self.client.post(self.base + "attachments/listen", json={"token": token, "name": "paise.mp3"})
+        self.assertEqual(listen.status_code, 404)
         self.post("apply", token=token, allow_partial=True)
         self.assertEqual(self.item.notes[0][1], "[sound:paise.mp3]")
         self.assertEqual(self.item.notes[3][1], "")

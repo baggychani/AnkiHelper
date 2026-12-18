@@ -273,8 +273,8 @@ function DataGrid({ noteType, edits: sharedEdits, onUpdate, onPasteRange, onRows
         onClick={() => setMode(mode === 'latin' ? 'plain' : 'latin')}
         title="켜면 병음 성조와 라틴 문자 악센트를 생략해도 찾을 수 있습니다."
         className="group inline-flex h-9 shrink-0 items-center gap-2 rounded-lg px-1 text-sm text-slate-700">
-        <span aria-hidden className="flex h-[18px] w-8 items-center rounded-full bg-slate-300 p-[3px] transition-colors group-aria-checked:bg-indigo-600">
-          <span className="size-3 rounded-full bg-white shadow-sm transition-transform group-aria-checked:translate-x-[14px] motion-reduce:transition-none" />
+        <span aria-hidden className="flex h-[18px] w-8 items-center rounded-full bg-slate-300 p-[3px] transition-colors duration-200 group-aria-checked:bg-indigo-600">
+          <span className="size-3 rounded-full bg-white shadow-sm transition-transform duration-200 ease-[cubic-bezier(.22,1,.36,1)] group-aria-checked:translate-x-[14px]" />
         </span>
         라틴 부호 무시
       </button>

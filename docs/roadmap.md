@@ -83,6 +83,9 @@
 - [x] 언어·화자·속도 선택, 미리 듣기, 단어·구·문장별 파일명과 표기 열 선택
 - [x] 같은 원문과 설정의 음성 재사용, 원문 변경 감지, 직접 녹음한 파일 보호
 - [x] 일괄 생성·일시 정지·재개·실패분 재시도, MP3를 작업본에 연결
+- [x] 필드별 설정 기억, 한국어 화자 표시, 원문·기본 예문 미리 듣기, 파일명 예시와 진행 시간 표시
+- [x] 음성 목록 캐시, 미리 들은 음성 재사용과 생성 중 최근 음성 재생
+- [ ] 여러 필드 작업 등록, 제한된 병렬 처리 실측, 종료 후 작업 복구, 백그라운드 생성
 - [ ] 월별 사용량 집계, 실제 Azure 키와 Anki에서 발음·오프라인 재생 확인
 
 [DailyLanguages 음성 합성](https://github.com/baggychani/DailyLanguages/blob/d0c33a21bb2c99935470146ec2390c41f654748b/tts.mjs)과 [파일 관리](https://github.com/baggychani/DailyLanguages/blob/d0c33a21bb2c99935470146ec2390c41f654748b/public/audiopage.js)를 참고한다. 키는 APKG나 프로젝트에 포함하지 않는다.

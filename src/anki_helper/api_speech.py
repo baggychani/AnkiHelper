@@ -50,8 +50,8 @@ def clear_settings() -> dict:
 
 
 @router.get("/voices")
-def voices() -> list[dict[str, str]]:
-    return _checked(azure_speech.voices)
+def voices(refresh: bool = False) -> list[dict[str, str]]:
+    return _checked(azure_speech.voices, refresh)
 
 
 class Preview(BaseModel):
@@ -62,7 +62,5 @@ class Preview(BaseModel):
 
 @router.post("/preview")
 def preview(payload: Preview) -> dict:
-    if len(payload.text) > azure_speech.MAX_PREVIEW:
-        raise HTTPException(400, detail=f"미리 듣기는 {azure_speech.MAX_PREVIEW}자까지 가능합니다.")
-    audio = _checked(azure_speech.synthesize, payload.text, payload.voice, payload.rate)
+    audio = _checked(azure_speech.preview_audio, payload.text, payload.voice, payload.rate)
     return {"audio": base64.b64encode(audio).decode("ascii")}

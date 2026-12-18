@@ -70,6 +70,7 @@ class Task:
     source: Path | None = None
     ready: Path | None = None
     error: str = ""
+    preview_audio: bytes | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -131,12 +132,15 @@ class Plan:
     cursor: int = 0
     queue: list[Task] = field(default_factory=list)
     errors: list[Task] = field(default_factory=list)
+    recent: list[Task] = field(default_factory=list)
 
     def preview(self) -> dict:
         self.queue = list(self.tasks.values())
         return {
             "token": self.token, "entries": self.entries, "unused": self.unused, "tasks": len(self.tasks),
-            "characters": sum(len(t.text) for t in self.queue if t.source is None), "updated": len(self.changes),
+            "characters": sum(len(t.text) for t in self.queue if t.source is None and t.preview_audio is None),
+            "cached": sum(t.preview_audio is not None for t in self.queue), "updated": len(self.changes),
+            "current": self.queue[0].text if self.queue else "",
         }
 
     def progress(self) -> dict:
@@ -144,6 +148,8 @@ class Plan:
         return {
             "remaining": remaining, "done": len(self.tasks) - remaining - len(self.errors), "failed": len(self.errors),
             "errors": [f"{task.name} · {task.error}" for task in self.errors[:12]],
+            "current": self.queue[self.cursor].text if remaining else "",
+            "recent": [{"name": t.name, "text": t.text} for t in self.recent],
         }
 
     def retry(self) -> None:
@@ -167,8 +173,10 @@ class Plan:
                         raise ValueError("비교 이후 파일이 바뀌었습니다. 다시 비교하세요.")
                 else:
                     voice = self.options.voice
-                    audio = azure_speech.synthesize(task.text, voice, self.options.rate)
+                    audio = task.preview_audio or azure_speech.synthesize(task.text, voice, self.options.rate)
                     path.write_bytes(named_mp3(audio, task.text, voice, task.digest))
+                    self.recent = [task, *self.recent[:2]]
+                    task.preview_audio = None
                 task.ready = path
             except (ValueError, OSError) as exc:
                 path.unlink(missing_ok=True)
@@ -221,6 +229,27 @@ def _digest(path: Path) -> str:
         for data in iter(lambda: source.read(1024 * 1024), b""):
             result.update(data)
     return result.hexdigest()
+
+
+def _proposed_name(options: Options, pos: int, values: list[str], text: str, key: str) -> str:
+    label = plain_text(values[options.label]) if options.label is not None else ""
+    return speech_name(text, options.voice, options.gender, options.group, pos, label, options.prefix, key)
+
+
+def speech_sample(package: DeckPackage, item: NoteType, options: Options) -> dict:
+    """Show one local example. Never scan the archive or replace the active batch."""
+    options.validate_rows(item)
+    if options.kind != "speech" or len(options.rows) != 1:
+        raise ValueError("예시로 사용할 노트 하나를 선택하세요.")
+    pos = options.rows[0]
+    values = item.notes[pos] + [""] * (len(item.fields) - len(item.notes[pos]))
+    text = plain_text(values[options.source])
+    if not text:
+        return {"text": "", "name": ""}
+    key = fingerprint(text, options.voice, options.rate)
+    name = _proposed_name(options, pos, values, text, key)
+    return {"text": text[:azure_speech.MAX_PREVIEW],
+            "name": reserve(name, {n.casefold() for n in package.media.values()}, key)}
 
 
 def prepare(package: DeckPackage, item: NoteType, options: Options) -> Plan:
@@ -284,8 +313,7 @@ def prepare(package: DeckPackage, item: NoteType, options: Options) -> Plan:
                     continue
                 name = dedup.get(key)
                 if not name:
-                    label = plain_text(values[options.label]) if options.label is not None else ""
-                    proposed = speech_name(text, options.voice, options.gender, options.group, pos, label, options.prefix, key)
+                    proposed = _proposed_name(options, pos, values, text, key)
                     name = reserve(proposed, reserved, key)
             else:
                 key = str(source)
@@ -308,11 +336,15 @@ def prepare(package: DeckPackage, item: NoteType, options: Options) -> Plan:
             if name in existing:
                 plan.reused[name] = existing[name]
             elif key not in plan.tasks:
-                plan.tasks[key] = Task(name, text, digest, source)
+                # Hold only cached hits for this reviewed plan so an eviction cannot
+                # silently increase the number of characters sent to Azure.
+                cached = azure_speech.cached_audio(text, options.voice, options.rate) if speech else None
+                plan.tasks[key] = Task(name, text, digest, source, preview_audio=cached)
             dedup[key] = name
             values[options.target] = old + markup if options.policy == "append" else markup
             plan.changes[pos] = name, values
             entry.update(status="ready", reason="기존 파일 재사용" if name in existing else
+                         "미리 듣기 재사용" if plan.tasks[key].preview_audio is not None else
                          "생성 음성 갱신" if previous else "새 음성" if speech else "파일 연결")
     plan.unused = sorted(p.name for paths in files.values() for p in paths if p not in matched)
     return plan

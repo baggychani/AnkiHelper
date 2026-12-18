@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import secrets
 import zipfile
 from typing import Literal
@@ -10,7 +11,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from .api_workspace import Workspace
-from .attachments import Options, prepare
+from .attachments import Options, prepare, speech_sample
 from .edit_history import stamp
 
 router = APIRouter(prefix="/api/note-types/{note_type_id}/attachments")
@@ -19,6 +20,33 @@ router = APIRouter(prefix="/api/note-types/{note_type_id}/attachments")
 class Approval(BaseModel):
     token: str
     allow_partial: bool = False
+
+
+class ListenRequest(BaseModel):
+    token: str
+    name: str
+
+
+@router.post("/sample")
+def sample(state: Workspace, note_type_id: str, payload: Options) -> dict:
+    try:
+        return speech_sample(state.require_package(), state.note_type(note_type_id), payload)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
+@router.post("/listen")
+def listen(state: Workspace, note_type_id: str, payload: ListenRequest) -> dict:
+    plan = state.attachments.plan
+    if not plan or plan.note_type != note_type_id or not secrets.compare_digest(plan.token.encode(), payload.token.encode()):
+        raise HTTPException(409, detail="음성 작업이 만료되었습니다.")
+    task = next((t for t in plan.tasks.values() if t.name == payload.name and t.source is None), None)
+    if not task or not task.ready:
+        raise HTTPException(404, detail="생성된 음성을 찾을 수 없습니다.")
+    try:
+        return {"audio": base64.b64encode(task.ready.read_bytes()).decode("ascii")}
+    except OSError as exc:
+        raise HTTPException(404, detail="음성을 재생할 수 없습니다.") from exc
 
 
 @router.post("/preview")

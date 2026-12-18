@@ -192,6 +192,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 
 .welcome-shell.welcome-pointer-tracking-off .welcome-content {
   transform: none;
+  /* A permanent layer here left stale hover-shadow stripes under the buttons in WebView2. */
+  will-change: auto;
 }
 
 .welcome-aurora-pointer {
@@ -249,6 +251,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 .welcome-action-btn {
   position: relative;
   overflow: hidden;
+  /* Paint each button and its hover shadow on its own layer so the shadow
+     is moved, not repainted, and leaves no stripes behind. */
+  will-change: transform;
+  backface-visibility: hidden;
   transition:
     transform .24s cubic-bezier(.22, 1, .36, 1),
     box-shadow .28s ease,
@@ -297,4 +303,67 @@ button:focus-visible, input:focus-visible, textarea:focus-visible {
 
 @media (max-height: 720px) {
   .sidebar-version { display: none; }
+}
+
+/* ---- Motion: dialogs, menus and segmented tabs ---- */
+.app-dialog > div { animation: app-backdrop-in .2s ease-out both; }
+.app-dialog > div > * { animation: app-dialog-in .24s cubic-bezier(.22, 1, .36, 1) both; }
+
+/* A copy of a closed dialog that only plays the closing motion. */
+.app-dialog-leave {
+  position: fixed;
+  z-index: 2147483000;
+  pointer-events: none;
+}
+.app-dialog-leave > div { animation: app-backdrop-out .18s ease-in both; }
+.app-dialog-leave > div > * { animation: app-dialog-out .16s ease-in both; }
+
+@keyframes app-backdrop-in { from { opacity: 0; } }
+@keyframes app-backdrop-out { to { opacity: 0; } }
+@keyframes app-dialog-in { from { opacity: 0; transform: translateY(10px) scale(.965); } }
+@keyframes app-dialog-out { to { opacity: 0; transform: translateY(6px) scale(.975); } }
+
+.app-menu { transform-origin: top right; }
+.app-menu[data-state="open"] { animation: app-menu-in .2s cubic-bezier(.22, 1, .36, 1) both; }
+.app-menu[data-state="closed"] { animation: app-menu-out .14s ease-in both; pointer-events: none; }
+.app-menu[data-state="open"] > * { animation: app-menu-item-in .26s cubic-bezier(.22, 1, .36, 1) both; }
+.app-menu[data-state="open"] > :nth-child(2) { animation-delay: .04s; }
+
+@keyframes app-menu-in { from { opacity: 0; transform: translateY(-6px) scale(.96); } }
+@keyframes app-menu-out { to { opacity: 0; transform: translateY(-4px) scale(.97); } }
+@keyframes app-menu-item-in { from { opacity: 0; transform: translateY(-3px); } }
+
+.segmented-indicator {
+  transition: left .24s cubic-bezier(.22, 1, .36, 1), width .24s cubic-bezier(.22, 1, .36, 1);
+}
+
+/* With reduced motion the panels only fade; nothing moves or scales. */
+@media (prefers-reduced-motion: reduce) {
+  .app-dialog > div > *, .app-menu[data-state="open"], .app-menu[data-state="open"] > * { animation-name: app-backdrop-in; }
+  .app-dialog-leave > div > *, .app-menu[data-state="closed"] { animation-name: app-backdrop-out; }
+}
+
+/* ---- Azure TTS: step panes, disclosures and the key lock ---- */
+.speech-step:not([hidden]) { animation: speech-step-in .22s cubic-bezier(.22, 1, .36, 1) both; }
+@keyframes speech-step-in { from { opacity: 0; transform: translateY(6px); } }
+
+.disclosure {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows .24s cubic-bezier(.22, 1, .36, 1), opacity .18s ease;
+}
+.disclosure[data-open] { grid-template-rows: 1fr; opacity: 1; }
+.disclosure > div { min-height: 0; overflow: hidden; }
+
+/* The key box draws its own focus ring around the lock and the field. */
+.speech-key:focus-visible { outline: none; }
+.speech-lock { flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; overflow: visible; }
+.speech-lock rect { fill: color-mix(in srgb, currentColor 16%, transparent); }
+.speech-lock-shackle { transform: translateY(-2px); transition: transform .3s cubic-bezier(.3, 1.7, .5, 1); }
+.speech-lock[data-locked] .speech-lock-shackle { transform: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .speech-step:not([hidden]) { animation-name: app-backdrop-in; }
+  .disclosure, .speech-lock-shackle { transition: none; }
 }

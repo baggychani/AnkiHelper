@@ -441,9 +441,7 @@ export function MediaPage({ onExport, onExportSelected, notify, beforeLibrary, h
     </div>
     <section className="flex min-h-0 flex-1 flex-col rounded-[18px] border border-slate-200/70 bg-white p-4 shadow-card lg:rounded-[22px] lg:p-5">
       <div className="mb-4 flex shrink-0 flex-wrap items-center justify-between gap-3">
-        <div className="min-w-56 flex-1"><h3 className="text-lg font-semibold">미디어 관리</h3>
-          <p className="mt-1 text-xs leading-5 text-slate-500">노트나 디자인에서 쓰는 원래 이름을 우선합니다. 새 폰트나 <code>_이름</code>으로만 쓰는 파일에는 <code>_</code>를 자동으로 붙입니다.</p>
-        </div>
+        <div className="min-w-56 flex-1"><h3 className="text-lg font-semibold">미디어 관리</h3></div>
         <div className="flex flex-wrap items-center gap-2">
           <MediaHistoryButtons history={history} onChange={changeDeletion}
             disabled={loading || saving || bulkBusy || renaming || deleteBusy || !!editing || !!deleteConfirm || !!library || !!designTarget} />
@@ -456,6 +454,21 @@ export function MediaPage({ onExport, onExportSelected, notify, beforeLibrary, h
           파일 정보·일괄 관리
         </button><button onClick={() => void inspect()} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50"><ScanSearch size={15} />미디어 검사</button><button onClick={() => onExport(filter === 'all' ? undefined : filter)} className="inline-flex w-28 shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[#151d31] text-sm font-semibold text-white"><Download size={15} />{exportLabel}</button></div>
       {error && <p role="alert" className="mb-3 rounded-xl bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">{error}</p>}
+      {health && (() => {
+        const issues = [
+          health.missing.length > 0 && `누락된 참조 ${health.missing.length}개: ${health.missing.slice(0, 3).map((item) => `${item.filename} (${item.location})`).join(', ')}`,
+          health.mapped_missing.length > 0 && `APKG 미디어 맵에만 남은 파일 ${health.mapped_missing.length}개`,
+          health.unused.length > 0 && `노트·디자인에서 쓰이지 않는 일반 파일 ${health.unused.length}개`,
+          health.static_unreferenced.length > 0 && `참조되지 않는 디자인용 _ 파일 ${health.static_unreferenced.length}개`,
+          health.case_collisions.length > 0 && `대소문자 충돌 ${health.case_collisions.length}개`,
+          health.unindexed_entries.length > 0 && `미디어 맵에 없는 APKG 항목 ${health.unindexed_entries.length}개`,
+        ].filter((issue): issue is string => !!issue)
+        return <div role="region" aria-label="미디어 검사 결과" className={`mb-2 flex max-h-24 shrink-0 items-start gap-2 overflow-auto rounded-lg border px-3 py-1.5 text-xs leading-5 ${issues.length ? 'border-amber-200 bg-amber-50 text-amber-900' : 'border-emerald-200 bg-emerald-50 text-emerald-800'}`}>
+          <b className="shrink-0">미디어 검사</b>
+          <span className="min-w-0 flex-1">{issues.length ? issues.join(' · ') : '누락·중복·미사용 참조를 찾지 못했습니다.'}</span>
+          <button onClick={() => setHealth(null)} className="shrink-0 font-semibold opacity-80 hover:opacity-100">닫기</button>
+        </div>
+      })()}
       {(visible.length > 0 || checked.size > 0) && <div className="mb-2 flex shrink-0 flex-wrap items-center gap-3 px-1 text-xs text-slate-500">
         <label className="inline-flex items-center gap-2 font-medium"><input type="checkbox" disabled={!visible.length || bulkBusy}
           checked={allVisibleChecked} ref={(box) => { if (box) box.indeterminate = selectedMatches > 0 && !allVisibleChecked }}
@@ -468,7 +481,6 @@ export function MediaPage({ onExport, onExportSelected, notify, beforeLibrary, h
           <button disabled={bulkBusy} onClick={() => void confirmRemove(items.filter((item) => checked.has(item.stored_name)))} className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold text-rose-600 hover:bg-rose-50 disabled:opacity-50"><Trash2 size={13} />선택 항목 삭제</button>
         </div>}
       </div>}
-      {health && <div role="region" aria-label="미디어 검사 결과" className="mb-3 max-h-32 shrink-0 overflow-auto rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"><div className="flex items-center justify-between gap-3"><b>미디어 검사 결과</b><button onClick={() => setHealth(null)} className="font-semibold text-amber-700">닫기</button></div><div className="mt-2 space-y-1 leading-5">{health.missing.length > 0 && <p>누락된 참조 {health.missing.length}개: {health.missing.slice(0, 3).map((item) => `${item.filename} (${item.location})`).join(', ')}</p>}{health.mapped_missing.length > 0 && <p>APKG 미디어 맵에만 남은 파일 {health.mapped_missing.length}개</p>}{health.unused.length > 0 && <p>노트·디자인에서 쓰이지 않는 일반 파일 {health.unused.length}개</p>}{health.static_unreferenced.length > 0 && <p>참조되지 않는 디자인용 _ 파일 {health.static_unreferenced.length}개</p>}{health.case_collisions.length > 0 && <p>대소문자 충돌 {health.case_collisions.length}개</p>}{health.unindexed_entries.length > 0 && <p>미디어 맵에 없는 APKG 항목 {health.unindexed_entries.length}개</p>}{health.missing.length + health.mapped_missing.length + health.unused.length + health.static_unreferenced.length + health.case_collisions.length + health.unindexed_entries.length === 0 && <p>누락·중복·미사용 참조를 찾지 못했습니다.</p>}</div></div>}
       <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-slate-200">
         {visible.length === 0 ? <div role="status" className="grid h-full min-h-40 place-items-center px-4 text-center text-sm text-slate-600">
           {loading ? '미디어를 불러오는 중…' : items.length ? '검색 결과가 없습니다.' : '추가한 이미지, 음성, 영상, 폰트 파일이 여기에 표시됩니다.'}

@@ -8,12 +8,18 @@ import json
 import os
 import re
 import tempfile
+from collections import OrderedDict
 from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from .speech_files import fingerprint
+
 MAX_TEXT = 2_000
 MAX_PREVIEW = 300
+_MAX_PREVIEWS = 32
+_MAX_PREVIEW_BYTES = 16 * 1024 * 1024
 OUTPUT_FORMAT = "audio-24khz-96kbitrate-mono-mp3"
 _VOICE = re.compile(
     r"(?P<locale>[a-z]{2,3}-(?:[A-Z][a-z]{3}-)?(?:[A-Z]{2}|[0-9]{3})(?:-[a-z]{3,12})?)-[A-Za-z0-9][A-Za-z0-9:_-]{1,120}"
@@ -25,6 +31,37 @@ _KEY_ERROR = "Azure Speech 키와 리소스 지역을 확인해 주세요."
 def _path() -> Path:
     local = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
     return Path(local) / "Anki Helper" / "azure-speech.dat"
+
+
+@dataclass
+class _SpeechCache:
+    revision: tuple[Path, int, int] | None = None
+    voices: list[dict[str, str]] = field(default_factory=list)
+    previews: OrderedDict[str, bytes] = field(default_factory=OrderedDict)
+
+
+# The local API serializes requests. Neither a subscription key nor the source
+# text is retained in this process-only cache.
+_cache = _SpeechCache()
+
+
+def _current_cache() -> _SpeechCache:
+    global _cache
+    path = _path()
+    try:
+        stat = path.stat()
+        revision = (path, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        revision = (path, 0, 0)
+    # Also catch changes made by a different app instance.
+    if revision != _cache.revision:
+        _cache = _SpeechCache(revision)
+    return _cache
+
+
+def _clear_cache() -> None:
+    global _cache
+    _cache = _SpeechCache()
 
 
 def _dpapi(data: bytes, *, decrypt: bool) -> bytes:
@@ -87,9 +124,14 @@ def _load() -> tuple[str, str] | None:
         raise ValueError("저장된 Azure Speech 설정을 읽지 못했습니다. 이 Windows 계정에서 키를 다시 저장하세요.") from None
 
 
+def _summary(credentials: tuple[str, str] | None) -> dict:
+    # Only the last four characters identify a saved key on screen, and only for keys long enough to stay secret.
+    region, key = credentials or ("", "")
+    return {"configured": credentials is not None, "region": region, "key_tail": key[-4:] if len(key) >= 16 else ""}
+
+
 def settings() -> dict:
-    credentials = _load()
-    return {"configured": credentials is not None, "region": credentials[0] if credentials else ""}
+    return _summary(_load())
 
 
 def save_settings(region: str, key: str) -> dict:
@@ -103,20 +145,22 @@ def save_settings(region: str, key: str) -> dict:
             staged = Path(output.name)
             output.write(payload)
         staged.replace(destination)
+        _clear_cache()
     except OSError:
         raise ValueError("Azure Speech 키를 Windows 사용자 계정에 암호화해 저장하지 못했습니다.") from None
     finally:
         if staged:
             staged.unlink(missing_ok=True)
-    return {"configured": True, "region": region}
+    return _summary((region, key))
 
 
 def clear_settings() -> dict:
     try:
         _path().unlink(missing_ok=True)
+        _clear_cache()
     except OSError:
         raise ValueError("저장된 Azure Speech 키를 삭제하지 못했습니다.") from None
-    return {"configured": False, "region": ""}
+    return _summary(None)
 
 
 def _request(ssml: bytes | None = None) -> bytes:
@@ -154,7 +198,10 @@ def _request(ssml: bytes | None = None) -> bytes:
     return data
 
 
-def voices() -> list[dict[str, str]]:
+def voices(refresh: bool = False) -> list[dict[str, str]]:
+    cache = _current_cache()
+    if cache.voices and not refresh:
+        return cache.voices
     data = _request()
     try:
         entries = json.loads(data)
@@ -172,7 +219,8 @@ def voices() -> list[dict[str, str]]:
             result.append({"name": name, "locale": locale, "display_name": label, "gender": gender})
     if not result:
         raise ValueError("Azure Speech에서 사용할 수 있는 음성 목록을 받지 못했습니다.")
-    return sorted(result, key=lambda entry: (entry["locale"], entry["name"]))
+    cache.voices = sorted(result, key=lambda entry: (entry["locale"], entry["name"]))
+    return cache.voices
 
 
 def validate_speech(text: str, voice: str, rate: int) -> None:
@@ -181,7 +229,36 @@ def validate_speech(text: str, voice: str, rate: int) -> None:
     if not isinstance(voice, str) or not _VOICE.fullmatch(voice) or "MultiTalker" in voice:
         raise ValueError("Azure 음성 목록에서 화자를 선택하세요.")
     if type(rate) is not int or not -50 <= rate <= 50:
-        raise ValueError("읽기 속도는 -50%에서 +50% 사이로 지정하세요.")
+        raise ValueError("읽기 속도는 50%에서 150% 사이로 지정하세요.")
+
+
+def cached_audio(text: str, voice: str, rate: int) -> bytes | None:
+    """Look up a matching preview without reading credentials or making a request."""
+    if not _cache.previews or len(text) > MAX_PREVIEW:
+        return None
+    key = fingerprint(text, voice, rate)
+    if key not in _cache.previews:
+        return None
+    previews = _current_cache().previews
+    audio = previews.get(key)
+    if audio is not None:
+        previews.move_to_end(key)
+    return audio
+
+
+def preview_audio(text: str, voice: str, rate: int) -> bytes:
+    if len(text) > MAX_PREVIEW:
+        raise ValueError(f"미리 듣기는 {MAX_PREVIEW}자까지 가능합니다.")
+    validate_speech(text, voice, rate)
+    audio = cached_audio(text, voice, rate)
+    if audio is not None:
+        return audio
+    previews = _current_cache().previews
+    audio = synthesize(text, voice, rate)
+    previews[fingerprint(text, voice, rate)] = audio
+    while len(previews) > _MAX_PREVIEWS or sum(map(len, previews.values())) > _MAX_PREVIEW_BYTES:
+        previews.popitem(last=False)
+    return audio
 
 
 def synthesize(text: str, voice: str, rate: int) -> bytes:
